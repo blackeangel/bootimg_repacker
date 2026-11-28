@@ -5,6 +5,8 @@
 // the loader's code, and a signature:
 //
 //   [ device header  0x200 bytes: "EMMC_BOOT" (or "SF_BOOT", "SDMMC_BOOT") padded to 12, u32 version, u32 size, 0xFF ]   (images of a partition)
+//                    on UFS: "UFS_BOOT", and the size word says 0x1000: the block that holds the BRLYT (still at 0x200) is that big, and the chain
+//                    begins behind it
 //   [ BRLYT          the boot ROM's layout record: "BRLYT", version, the offset of the chain, the size of the file, "BBBB", the kind of flash
 //                    (0x10005 eMMC), the offset and the size again, one more word; zeros and 0xFF up to the chain ]
 //   [ GFH chain      FILE_INFO, BL_INFO, BROM_CFG, ANTI_CLONE, BROM_SEC_CFG, BL_SEC_KEY ... each: u32 "MMM" + version byte, u16 size, u16 type ]
@@ -13,9 +15,10 @@
 //   [ 0xFF up to a multiple of 0x200 (the images of a partition that were looked at) ]
 //
 // The layouts and the names of the fields are those of MediaTek's own header definitions as they stand in U-Boot's tools/mtk_image.h (written by
-// MediaTek engineers). The images that the layout was checked against are five real preloaders: GFH at the start of the file (three of them), and
-// behind a device header and a BRLYT at 0x800 (two of them). The sizes of all six headers that they have (FILE_INFO 0x38, BL_INFO 0xC, BROM_CFG 0x64,
-// ANTI_CLONE 0x14, BROM_SEC_CFG 0x30, BL_SEC_KEY 0x214) are the sizes that the definitions give.
+// MediaTek engineers). The images that the layout was checked against are real preloaders: GFH at the start of the file (five of them), behind a
+// device header and a BRLYT at 0x800 (two of them, eMMC), and behind the UFS_BOOT header of 0x1000 bytes (one, UFS). The sizes of all six headers
+// that they have (FILE_INFO 0x38, BL_INFO 0xC, BROM_CFG 0x64, ANTI_CLONE 0x14, BROM_SEC_CFG 0x30, BL_SEC_KEY 0x214) are the sizes that the
+// definitions give.
 //
 // What is known of the fields is used and no more: FILE_INFO is read as its fields (the sizes in it are made again by build()), every other
 // header is kept as the bytes it is, so that a header of a kind that abr has no name for loses nothing. A signature that is the SHA-256 of the
@@ -50,7 +53,8 @@ inline constexpr uint8_t kSigNone = 0;
 inline constexpr uint8_t kSigSha256 = 1;
 inline constexpr size_t kSha256Size = 32;
 
-inline constexpr size_t kDeviceHeaderSize = 0x200;
+inline constexpr size_t kDeviceHeaderSize = 0x200;      // where the BRLYT is, and the size that the device header of eMMC, SPI flash and SD says
+inline constexpr size_t kUfsDeviceHeaderSize = 0x1000;  // what the device header of UFS_BOOT says: the chain begins behind it
 inline constexpr size_t kBrlytSize = 0x28;
 inline constexpr uint32_t kBrlytMagic = 0x42424242;  // "BBBB"
 inline constexpr uint32_t kBrlytNand = 0x10002;
@@ -100,15 +104,16 @@ Header write_file_info(const FileInfo& f);
 
 // The device header and the BRLYT of an image of a partition (what is in front of the chain).
 struct Device {
-    std::string boot_name;  // "EMMC_BOOT", "SF_BOOT", "SDMMC_BOOT"
+    std::string boot_name;  // "EMMC_BOOT", "SF_BOOT", "SDMMC_BOOT", "UFS_BOOT"
     uint32_t boot_version = 1, boot_size = 0;
     uint32_t version = 0, header_size = 0, total_size = 0, magic = 0, type = 0, header_size_2 = 0, total_size_2 = 0, unused = 0;
 };
 
 // How the two sizes of the BRLYT are worked out when the image is built again: they are the size of the whole file (the 0xFF fill that makes it
-// a multiple of 0x200 is in it: what the two images that have a BRLYT show), the end of the loader (where the chain begins + FILE_INFO.total_size),
-// or neither -- a number that is kept as it is.
-enum class SizeBasis { Literal, File, Chain };
+// a multiple of 0x200 is in it: what the two eMMC images that have a BRLYT show), the end of the loader (where the chain begins +
+// FILE_INFO.total_size), the room that the partition gives the loader (where the chain begins + FILE_INFO.max_size: what the UFS image shows,
+// 0x1000 + 0x100000 for a file of 815460 bytes), or none of these -- a number that is kept as it is.
+enum class SizeBasis { Literal, File, Chain, MaxSize };
 const char* size_basis_name(SizeBasis b);
 std::optional<SizeBasis> size_basis_from_name(std::string_view name);
 
@@ -127,7 +132,8 @@ struct Image {
 };
 
 // The device header and the BRLYT at the start of `d` (or of the prefix of an image: what is in front of the chain), or nothing when `d` does not
-// start with a device header of a boot medium that U-Boot's definitions name (EMMC_BOOT, SF_BOOT, SDMMC_BOOT) and a BRLYT of the kind they name.
+// start with a device header of a boot medium that U-Boot's definitions name (EMMC_BOOT, SF_BOOT, SDMMC_BOOT; and UFS_BOOT, which the real image
+// shows) and a BRLYT of the kind they name.
 std::optional<Device> parse_device(const Bytes& d);
 
 // Where the chain begins: 0 for a file that starts with a FILE_INFO header; the offset that the BRLYT names when the file starts with a device

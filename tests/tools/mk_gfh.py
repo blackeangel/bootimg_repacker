@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Synthetic MediaTek preloader images (GFH chain), built from the layout of U-Boot's tools/mtk_image.h.
-usage: mk_gfh.py OUTDIR   -- writes raw_sha256.bin, emmc_sha256.img, raw_sig5.bin, emmc_none.img, raw_gzip_loader.bin, sf_boot.img
+usage: mk_gfh.py OUTDIR   -- writes raw_sha256.bin, emmc_sha256.img, raw_sig5.bin, emmc_none.img, raw_gzip_loader.bin, sf_boot.img, ufs_sha256.img, ufs_sig5.img
 """
 import gzip, hashlib, os, struct, sys, zlib
 
@@ -61,6 +61,20 @@ def partition(inner, boot_name=b'EMMC_BOOT', brlyt_type=0x10005, at=0x800, align
     return bytes(d)
 
 
+def ufs_partition(inner, brlyt_type=0x10005, at=0x1000):
+    """An image of a UFS boot partition, as the real one lies: UFS_BOOT with a size word of 0x1000, the BRLYT still at 0x200, the chain at 0x1000, the
+    file ending where the signature does (no fill), and in the BRLYT not the size of the file but where the chain begins plus FILE_INFO.max_size."""
+    max_size = struct.unpack_from('<I', inner, 36)[0]
+    total = at + max_size
+    d = bytearray(b'\xff' * at) + bytearray(inner)
+    d[0:12] = b'UFS_BOOT'.ljust(12, b'\0')
+    struct.pack_into('<II', d, 12, 1, 0x1000)
+    d[0x200:0x208] = b'BRLYT\0\0\0'
+    struct.pack_into('<IIIIIIII', d, 0x208, 1, at, total, 0x42424242, brlyt_type, at, total, 1)
+    d[0x228:0x400] = b'\0' * (0x400 - 0x228)
+    return bytes(d)
+
+
 if __name__ == '__main__':
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
@@ -72,4 +86,6 @@ if __name__ == '__main__':
     zcode = gzip.compress(bytes((i * 7 + (i >> 5)) & 0xFF for i in range(30000)) + b'preloader ' * 200, 9, mtime=0)
     open(f'{out}/raw_gzip_loader.bin', 'wb').write(raw(1, zcode))
     open(f'{out}/sf_boot.img', 'wb').write(partition(raw(1, code), boot_name=b'SF_BOOT', brlyt_type=0x10007))
+    open(f'{out}/ufs_sha256.img', 'wb').write(ufs_partition(raw(1, code)))
+    open(f'{out}/ufs_sig5.img', 'wb').write(ufs_partition(raw(5, code, sig=pattern(0x66c, 201), max_size=0x100000)))
     print('ok')

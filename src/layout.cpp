@@ -701,7 +701,8 @@ Layout mtk_preloader(const Bytes& d) {
     if (img.device) {
         const mtkgfh::Device& v = *img.device;
         l.add("device header and BRLYT", "device", 0, at, 0, "");
-        l.add("device header", "", 0, std::min<uint64_t>(v.boot_size, at), 1, v.boot_name + ", version " + std::to_string(v.boot_version));
+        // (The device header of UFS says that it is 0x1000 bytes, and the BRLYT is inside them, at 0x200: the lines show the 0x200 that are the header.)
+        l.add("device header", "", 0, std::min<uint64_t>(mtkgfh::kDeviceHeaderSize, at), 1, v.boot_name + ", version " + std::to_string(v.boot_version));
         if (at >= mtkgfh::kDeviceHeaderSize + mtkgfh::kBrlytSize)
             l.add("BRLYT", "", mtkgfh::kDeviceHeaderSize, mtkgfh::kBrlytSize, 1,
                   mtkgfh::brlyt_type_name(v.type) + ", headers at " + hex(v.header_size) + ", size " + hex(v.total_size));

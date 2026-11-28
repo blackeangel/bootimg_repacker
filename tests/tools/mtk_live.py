@@ -211,7 +211,7 @@ with live.section('2. the preloader (GFH chain)'):
     def preloader(path):
         """-> (start of the first header, FILE_INFO as a dict, the loader (what the headers say is the code), the signature bytes, problems)"""
         d = read(path)
-        start = struct.unpack_from("<I", d, 0x20C)[0] if d[:9] in (b"EMMC_BOOT", b"SF_BOOT\0\0") else 0
+        start = struct.unpack_from("<I", d, 0x20C)[0] if d[:9] in (b"EMMC_BOOT", b"SF_BOOT\0\0") or d[:8] == b"UFS_BOOT" else 0
         problems = []
         if d[start + 8:start + 17] != b"FILE_INFO":
             return start, {}, b"", b"", ["no FILE_INFO at %#x" % start]
@@ -228,7 +228,7 @@ with live.section('2. the preloader (GFH chain)'):
         return start, fi, loader, sig, problems
 
 
-    PRELOADERS = ("raw_sha256.bin", "emmc_sha256.img", "raw_sig5.bin", "emmc_none.img", "raw_gzip_loader.bin", "sf_boot.img")
+    PRELOADERS = ("raw_sha256.bin", "emmc_sha256.img", "raw_sig5.bin", "emmc_none.img", "raw_gzip_loader.bin", "sf_boot.img", "ufs_sha256.img", "ufs_sig5.img")
     for name in PRELOADERS:
         f = untouched(GFH, name, "mtk_preloader")
         start, fi, loader, sig, problems = preloader(os.path.join(GFH, name))
@@ -257,6 +257,21 @@ with live.section('2. the preloader (GFH chain)'):
         d2 = read(new)
         if d2[:9] in (b"EMMC_BOOT", b"SF_BOOT\0\0"):
             live.check(len(d2) % 0x200 == 0 and struct.unpack_from("<I", d2, 0x210)[0] == len(d2), name + ": the size in BRLYT is the size of the file, a multiple of 0x200", "%d" % len(d2))
+        elif d2[:8] == b"UFS_BOOT":
+            # UFS: the file ends where the signature does, and the BRLYT holds the room of the partition: where the chain begins plus max_size
+            live.check(len(d2) == start2 + fi2["total"], name + ": a UFS image is not rounded up: it ends where the signature does", "%d vs %d" % (len(d2), start2 + fi2["total"]))
+            live.check(struct.unpack_from("<II", d2, 0x210)[0] == start2 + fi2["max_size"] and struct.unpack_from("<I", d2, 0x220)[0] == start2 + fi2["max_size"],
+                       name + ": the sizes in BRLYT are where the chain begins plus max_size")
+            live.check(d2[:0x230] == read(os.path.join(GFH, name))[:0x230] and d2[0x230:start2] == read(os.path.join(GFH, name))[0x230:start2],
+                       name + ": the device header and what is between it and the chain are the bytes they were")
+            # a bigger room in the manifest: the BRLYT follows it
+            manifest_set(f, "max_size", "0x300000")
+            roomy = live.fresh(name + ".roomy")
+            rc, text = live.run("pack", "-i", f, "-o", roomy)
+            if live.check(rc == 0, name + ": pack with a larger max_size", text[-300:]):
+                d3 = read(roomy)
+                live.check(struct.unpack_from("<I", d3, 0x210)[0] == start2 + 0x300000 and struct.unpack_from("<I", d3, 0x220)[0] == start2 + 0x300000,
+                           name + ": the BRLYT follows a larger max_size")
         # abr reads what it wrote
         out2 = live.fresh(name + ".e2")
         rc, text = live.run("unpack", "-i", new, "-o", out2)

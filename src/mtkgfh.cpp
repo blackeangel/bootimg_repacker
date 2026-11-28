@@ -107,6 +107,7 @@ const char* size_basis_name(SizeBasis b) {
     switch (b) {
         case SizeBasis::File: return "file";
         case SizeBasis::Chain: return "chain";
+        case SizeBasis::MaxSize: return "max_size";
         default: return "literal";
     }
 }
@@ -114,6 +115,7 @@ const char* size_basis_name(SizeBasis b) {
 std::optional<SizeBasis> size_basis_from_name(std::string_view name) {
     if (name == "file") return SizeBasis::File;
     if (name == "chain") return SizeBasis::Chain;
+    if (name == "max_size") return SizeBasis::MaxSize;
     if (name == "literal") return SizeBasis::Literal;
     return std::nullopt;
 }
@@ -291,10 +293,20 @@ Bytes serialize_headers(const std::vector<Header>& chain, size_t first) {
 
 std::optional<Device> parse_device(const Bytes& d) {
     if (d.size() < kDeviceHeaderSize + kBrlytSize) return std::nullopt;
+    // The name of the boot medium, and the size that its device header says it has: 0x200 for eMMC, SPI flash and SD; 0x1000 for UFS, where the BRLYT
+    // is still at 0x200, inside the block, and the chain begins behind it.
+    static constexpr struct {
+        const char* name;
+        size_t size;
+    } kBoots[] = {{"EMMC_BOOT", kDeviceHeaderSize}, {"SF_BOOT", kDeviceHeaderSize}, {"SDMMC_BOOT", kDeviceHeaderSize}, {"UFS_BOOT", kUfsDeviceHeaderSize}};
     std::string name;
-    for (const char* n : {"EMMC_BOOT", "SF_BOOT", "SDMMC_BOOT"})
-        if (field_is(d, 0, 12, n)) name = n;
-    if (name.empty() || le32(d, 12) != 1 || le32(d, 16) != kDeviceHeaderSize) return std::nullopt;
+    size_t boot_size = 0;
+    for (const auto& k : kBoots)
+        if (field_is(d, 0, 12, k.name)) {
+            name = k.name;
+            boot_size = k.size;
+        }
+    if (name.empty() || le32(d, 12) != 1 || le32(d, 16) != boot_size) return std::nullopt;
     constexpr size_t b = kDeviceHeaderSize;
     if (!field_is(d, b, 8, "BRLYT") || le32(d, b + 20) != kBrlytMagic) return std::nullopt;
     Device v;
@@ -362,6 +374,7 @@ Image parse(const Bytes& d) {
         if (v.total_size == v.total_size_2 && v.header_size == v.header_size_2) {
             if (v.total_size == d.size()) img.basis = SizeBasis::File;
             else if (v.total_size == img.consumed) img.basis = SizeBasis::Chain;
+            else if (v.total_size == uint64_t{at} + first.max_size) img.basis = SizeBasis::MaxSize;
         }
     }
     return img;
@@ -406,10 +419,10 @@ void fix_device(Bytes& file, const Image& img) {
     constexpr size_t b = kDeviceHeaderSize;
     if (file.size() < b + kBrlytSize) return;
     uint64_t total = file.size();
-    if (img.basis == SizeBasis::Chain) {
+    if (img.basis == SizeBasis::Chain || img.basis == SizeBasis::MaxSize) {
         const size_t at = img.at();
         if (file.size() < at + kFileInfoSize) return;
-        total = at + uint64_t{le32(file, at + 32)};
+        total = at + uint64_t{le32(file, at + (img.basis == SizeBasis::Chain ? 32 : 36))};  // FILE_INFO.total_size, FILE_INFO.max_size
     }
     if (total > 0xFFFFFFFFull) throw FormatError("mtkgfh: the file is " + std::to_string(total) + " bytes, more than the 32 bits of the sizes of the BRLYT");
     put32(file, b + 16, static_cast<uint32_t>(total));

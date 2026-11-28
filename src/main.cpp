@@ -4115,7 +4115,8 @@ std::string hex_text(uint64_t v) {
 // The byte that fills an image of a partition up to a multiple of kPreloaderSector behind the signature -- or nothing, when what is behind the loader is
 // not that (a file of another size, other bytes in it, a file that is not an image of a partition at all).
 std::optional<uint8_t> preloader_round_fill(const mtkgfh::Image& img, const Bytes& data) {
-    if (!img.device || data.size() % kPreloaderSector != 0 || data.size() - img.consumed >= kPreloaderSector) return std::nullopt;
+    // (A UFS image, whose BRLYT size is the room of the partition, is not rounded to anything: the file ends where the signature does.)
+    if (!img.device || img.basis == mtkgfh::SizeBasis::MaxSize || data.size() % kPreloaderSector != 0 || data.size() - img.consumed >= kPreloaderSector) return std::nullopt;
     const uint8_t fill = data.size() > img.consumed ? data[img.consumed] : 0xFF;
     for (size_t i = img.consumed; i < data.size(); ++i)
         if (data[i] != fill) return std::nullopt;
@@ -4126,6 +4127,7 @@ std::string preloader_basis_text(const mtkgfh::Device& v, mtkgfh::SizeBasis basi
     switch (basis) {
         case mtkgfh::SizeBasis::File: return "the size of the file, " + hex_text(v.total_size);
         case mtkgfh::SizeBasis::Chain: return "the end of the loader, " + hex_text(v.total_size);
+        case mtkgfh::SizeBasis::MaxSize: return "where the headers begin and the max_size of FILE_INFO, " + hex_text(v.total_size);
         default: return hex_text(v.total_size) + ", kept as it is";
     }
 }
@@ -4240,13 +4242,13 @@ Bytes repack_mtk_preloader(const Manifest& m, const fs::path& dir, const RepackO
     if (!img.prefix.empty()) {
         img.device = mtkgfh::parse_device(img.prefix);
         if (!img.device)
-            throw FormatError("device.bin is not the device header and the BRLYT of a boot medium (EMMC_BOOT, SF_BOOT or SDMMC_BOOT, 0x200 bytes, then \"BRLYT\")");
+            throw FormatError("device.bin is not the device header and the BRLYT of a boot medium (EMMC_BOOT, SF_BOOT or SDMMC_BOOT of 0x200 bytes, or UFS_BOOT of 0x1000; the BRLYT is at 0x200)");
         if (img.device->header_size != img.prefix.size())
             throw FormatError("device.bin is " + std::to_string(img.prefix.size()) + " bytes, and its BRLYT says that the headers begin at " + hex_text(img.device->header_size) +
                               " (the BRLYT is at 0x200: header_size, then total_size)");
         const std::string basis = m.get("brlyt_basis", "literal");
         const std::optional<mtkgfh::SizeBasis> b = mtkgfh::size_basis_from_name(basis);
-        if (!b) throw FormatError("manifest.txt: " + shown("brlyt_basis=" + basis) + " is none of file, chain, literal");
+        if (!b) throw FormatError("manifest.txt: " + shown("brlyt_basis=" + basis) + " is none of file, chain, max_size, literal");
         img.basis = *b;
     }
 

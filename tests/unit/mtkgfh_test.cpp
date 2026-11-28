@@ -12,6 +12,8 @@
 //   * the sizes in FILE_INFO follow what is built (a longer loader, a header more, another signature);
 //   * an image of a partition (device header, BRLYT, chain at 0x800, fill to 0x200): found, kept, and the sizes of the BRLYT worked out from
 //     the file, or from the end of the loader, or kept as they were;
+//   * the image of a UFS partition (UFS_BOOT with a size word of 0x1000, the BRLYT at 0x200, the chain at 0x1000, no fill, and the sizes of the
+//     BRLYT that are the offset of the chain and FILE_INFO.max_size): found, kept, and the BRLYT following max_size;
 //   * find_chain()/looks_like()/problem() on files that are not one, on the damaged ones (every cut of an image, sizes that do not agree, a
 //     BRLYT that points at nothing) and split_headers() on headers that are cut short or too many;
 //   * describe() of the headers that have names.
@@ -167,6 +169,31 @@ Bytes make_partition_image(const Spec& s, const char* boot_name = "EMMC_BOOT", u
     return d;
 }
 
+// The image of a UFS boot partition, as the real one lies: "UFS_BOOT" with a size word of 0x1000, the BRLYT still at 0x200, the chain at 0x1000,
+// the file ending where the signature does, and in the BRLYT not the size of the file but the room that the partition gives the loader: where the
+// chain begins and FILE_INFO.max_size.
+Bytes make_ufs_image(const Spec& s, const char* boot_name = "UFS_BOOT", uint32_t boot_size = 0x1000, uint32_t brlyt_type = kBrlytEmmc) {
+    Bytes d = make_image(s, 0x1000);
+    std::fill(d.begin(), d.begin() + 0x1000, 0xFF);
+    for (size_t i = 0; i < 12; ++i) d[i] = 0;
+    for (size_t i = 0; boot_name[i]; ++i) d[i] = static_cast<uint8_t>(boot_name[i]);
+    put32(d, 12, 1);
+    put32(d, 16, boot_size);
+    const char* brlyt = "BRLYT";
+    for (size_t i = 0; i < 8; ++i) d[0x200 + i] = i < 5 ? static_cast<uint8_t>(brlyt[i]) : 0;
+    const uint32_t total = 0x1000 + s.max_size;
+    put32(d, 0x200 + 8, 1);
+    put32(d, 0x200 + 12, 0x1000);
+    put32(d, 0x200 + 16, total);
+    put32(d, 0x200 + 20, kBrlytMagic);
+    put32(d, 0x200 + 24, brlyt_type);
+    put32(d, 0x200 + 28, 0x1000);
+    put32(d, 0x200 + 32, total);
+    put32(d, 0x200 + 36, 1);
+    for (size_t i = 0x228; i < 0x400; ++i) d[i] = 0;
+    return d;
+}
+
 // ------------------------------------------------------------------------------------------------------------------------ names --
 
 void test_names() {
@@ -190,9 +217,12 @@ void test_names() {
     EXPECT(std::string(size_basis_name(SizeBasis::File)) == "file");
     EXPECT(std::string(size_basis_name(SizeBasis::Chain)) == "chain");
     EXPECT(std::string(size_basis_name(SizeBasis::Literal)) == "literal");
+    EXPECT(std::string(size_basis_name(SizeBasis::MaxSize)) == "max_size");
     EXPECT(size_basis_from_name("file") == SizeBasis::File);
     EXPECT(size_basis_from_name("chain") == SizeBasis::Chain);
     EXPECT(size_basis_from_name("literal") == SizeBasis::Literal);
+    EXPECT(size_basis_from_name("max_size") == SizeBasis::MaxSize);
+    EXPECT(!size_basis_from_name("maxsize") && !size_basis_from_name("MAX_SIZE"));
     EXPECT(!size_basis_from_name("File"));
     EXPECT(!size_basis_from_name(""));
 }
@@ -568,6 +598,110 @@ void test_device() {
     EXPECT(!find_chain(long_name));
 }
 
+// ----------------------------------------------------------------------------------------------------------------------------- UFS --
+
+void test_ufs() {
+    const Bytes d = make_ufs_image(Spec{});
+    std::optional<Device> dev;
+    const std::optional<size_t> at = find_chain(d, &dev);
+    EXPECT(at && *at == 0x1000);
+    EXPECT(dev && dev->boot_name == "UFS_BOOT" && dev->boot_version == 1 && dev->boot_size == 0x1000);
+    EXPECT(dev && dev->version == 1 && dev->header_size == 0x1000 && dev->header_size_2 == 0x1000 && dev->magic == kBrlytMagic);
+    EXPECT(dev && dev->type == kBrlytEmmc && dev->total_size == 0x1000 + 0x80000 && dev->total_size_2 == 0x1000 + 0x80000 && dev->unused == 1);
+    EXPECT(looks_like(d));
+    EXPECT(problem(d).empty());
+
+    const Image img = parse(d);
+    EXPECT(img.at() == 0x1000 && img.prefix.size() == 0x1000 && img.device);
+    EXPECT(img.basis == SizeBasis::MaxSize);
+    EXPECT(img.consumed == d.size());  // no fill behind the signature
+    EXPECT(std::equal(img.prefix.begin(), img.prefix.end(), d.begin()));
+    const std::optional<Device> from_prefix = parse_device(img.prefix);
+    EXPECT(from_prefix && from_prefix->boot_name == "UFS_BOOT" && from_prefix->header_size == 0x1000 && from_prefix->total_size == 0x81000);
+    EXPECT(build(img) == d);
+
+    // Untouched, the BRLYT comes back as it was; a longer loader does not change it (the room of the partition is the same) ...
+    Bytes same = build(img);
+    fix_device(same, img);
+    EXPECT(same == d);
+    Image grown = img;
+    grown.payload.resize(grown.payload.size() + 700, 0x33);
+    Bytes b = build(grown);
+    fix_device(b, grown);
+    EXPECT(get32(b, 0x200 + 16) == 0x81000 && get32(b, 0x200 + 32) == 0x81000);
+    EXPECT(get32(b, 0x200 + 12) == 0x1000 && get32(b, 0x200 + 28) == 0x1000);
+    EXPECT(parse(b).payload == grown.payload && parse(b).basis == SizeBasis::MaxSize);
+    // ... and a larger max_size does: the sizes follow FILE_INFO.
+    FileInfo fi = read_file_info(grown.chain[0]);
+    fi.max_size = 0x200000;
+    grown.chain[0] = write_file_info(fi);
+    b = build(grown);
+    fix_device(b, grown);
+    EXPECT(get32(b, 0x200 + 16) == 0x201000 && get32(b, 0x200 + 32) == 0x201000);
+    EXPECT(parse(b).device->total_size == 0x201000 && parse(b).basis == SizeBasis::MaxSize);
+    // The sizes that a max_size of the file gives beyond 32 bits are refused, not cut.
+    fi.max_size = 0xFFFFF800u;
+    grown.chain[0] = write_file_info(fi);
+    b = build(grown);
+    EXPECT(throws([&] { fix_device(b, grown); }));
+
+    // Every other kind of signature and a signature that is the hash: the same.
+    for (uint8_t sig_type : {uint8_t{3}, uint8_t{5}}) {
+        Spec ss;
+        ss.sig_type = sig_type;
+        ss.sig = sig_type == 3 ? 0x124 : 0x66c;
+        ss.sec_key = sig_type == 3;
+        const Bytes x = make_ufs_image(ss);
+        EXPECT(looks_like(x) && parse(x).basis == SizeBasis::MaxSize && build(parse(x)) == x);
+    }
+    Spec hs;
+    hs.sig_type = kSigSha256;
+    hs.right_hash = true;
+    const Bytes hd = make_ufs_image(hs);
+    EXPECT(parse(hd).sha256_trailer && build(parse(hd)) == hd);
+    Image hi = parse(hd);
+    hi.payload.push_back(7);
+    const Bytes hb = build(hi);
+    EXPECT(Bytes(hb.end() - 32, hb.end()) == hash::sha256(hb.data() + 0x1000, hb.size() - 0x1000 - 32));
+
+    // When two readings of the size give the same number, the earlier one of file, chain, max_size is kept.
+    Spec tight;
+    tight.max_size = 1000 + 0xF0 + 0x40;  // the loader's total
+    EXPECT(parse(make_ufs_image(tight)).basis == SizeBasis::File);
+    // Sizes that are not the room of the partition: kept as they are.
+    Bytes odd = make_ufs_image(Spec{});
+    put32(odd, 0x200 + 16, 0x90000);
+    put32(odd, 0x200 + 32, 0x90000);
+    EXPECT(parse(odd).basis == SizeBasis::Literal);
+    Image og = parse(odd);
+    og.payload.resize(og.payload.size() + 9, 1);
+    b = build(og);
+    fix_device(b, og);
+    EXPECT(get32(b, 0x200 + 16) == 0x90000 && get32(b, 0x200 + 32) == 0x90000);
+
+    // The device header of UFS says 0x1000, the others 0x200: each name has its own size, and the BRLYT tells where the chain is.
+    EXPECT(!find_chain(make_ufs_image(Spec{}, "UFS_BOOT", 0x200)));
+    EXPECT(!find_chain(make_ufs_image(Spec{}, "EMMC_BOOT", 0x1000)));
+    EXPECT(!find_chain(make_ufs_image(Spec{}, "SF_BOOT", 0x1000, kBrlytNor)));
+    EXPECT(!find_chain(make_ufs_image(Spec{}, "UFS", 0x1000)));
+    EXPECT(!find_chain(make_ufs_image(Spec{}, "UFS_BOOT", 0x1000, kBrlytNand)));
+    Bytes moved = make_ufs_image(Spec{});
+    put32(moved, 0x200 + 12, 0x800);  // no FILE_INFO there
+    EXPECT(!find_chain(moved) && !looks_like(moved));
+    EXPECT(parse_device(moved));  // the device header and the BRLYT are still what they are
+    Bytes name_long = make_ufs_image(Spec{});
+    for (size_t i = 8; i < 12; ++i) name_long[i] = 'X';
+    EXPECT(!find_chain(name_long));
+
+    // Cut short at every place, behind the device header and in it: refused, never a crash.
+    bool all_refused = true;
+    for (size_t n = 0; n < d.size(); n += (n < 0x1100 ? 1 : 97)) {
+        const Bytes cut(d.begin(), d.begin() + static_cast<std::ptrdiff_t>(n));
+        if (looks_like(cut) || !throws([&] { (void)parse(cut); })) all_refused = false;
+    }
+    EXPECT(all_refused);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------- damaged --
 
 void test_damaged() {
@@ -812,6 +946,7 @@ int run_mtkgfh_tests() {
     test_edits();
     test_sha256();
     test_device();
+    test_ufs();
     test_damaged();
     test_split_headers();
     test_describe();

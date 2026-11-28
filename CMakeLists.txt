@@ -88,6 +88,28 @@ if(ABR_SANITIZE)
 endif()
 
 # ---------------------------------------------------------------------------
+# Warnings.
+#
+# Clang is the compiler that abr is written for: its front end is the stricter of the two, and what it takes without a word GCC takes too.
+# abr's own code (abr_core, abr, abr_unit_tests -- not the vendored libraries, whose warnings are not abr's to fix) is built with
+# -Wall -Wextra -Wpedantic, and the tree is kept free of warnings under Clang 18 and newer and under GCC 14.
+#   -DABR_WERROR=ON   makes a warning an error (what the CI builds with, so that one cannot be merged)
+# ---------------------------------------------------------------------------
+option(ABR_WERROR "Make a warning of abr's own code an error (the CI builds like that)" OFF)
+add_library(abr_warnings INTERFACE)
+if(MSVC)
+  target_compile_options(abr_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/W4>")
+  if(ABR_WERROR)
+    target_compile_options(abr_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/WX>")
+  endif()
+else()
+  target_compile_options(abr_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>")
+  if(ABR_WERROR)
+    target_compile_options(abr_warnings INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:-Werror>")
+  endif()
+endif()
+
+# ---------------------------------------------------------------------------
 # Size of the executable.
 #
 # A build that is given no type gets no optimisation at all (and, with the Android NDK, debug information as well): the executable that comes out
@@ -204,6 +226,7 @@ add_library(abr_core STATIC
 target_include_directories(abr_core PUBLIC include)
 target_link_libraries(abr_core PUBLIC
   abr_cxx_std
+  abr_warnings
   abr_sanitize
   abr_zlib_iface
   abr_lz4_iface
