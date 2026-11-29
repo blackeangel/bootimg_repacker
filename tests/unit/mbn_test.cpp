@@ -548,7 +548,7 @@ Bytes expected_table(const ElfSpec& s, const Bytes& headers, Algo algo) {
     const size_t ds = digest_size(algo);
     const auto h = [&](const uint8_t* p, size_t n) { return digest(algo, p, n); };
     if (s.phdr_placeholder) append(out, h(headers.data(), headers.size()));
-    out.insert(out.end(), ds, 0);  // the hash segment itself
+    append(out, Bytes(ds, 0));  // the hash segment itself (not out.insert(out.end(), ds, 0): GCC 14 takes ds for a number beyond the size of any object there)
     for (const SegSpec& g : s.segs) {
         if ((g.flags & 0x00100000) && !g.data.empty()) {  // paged: an entry for every page (the segments in the tests are made of whole pages at a page boundary)
             for (size_t pos = 0; pos < g.data.size(); pos += 0x1000)
@@ -556,7 +556,7 @@ Bytes expected_table(const ElfSpec& s, const Bytes& headers, Algo algo) {
         } else if (checked(g.flags) && !g.data.empty()) {
             append(out, h(g.data.data(), g.data.size()));
         } else {
-            out.insert(out.end(), ds, 0);
+            append(out, Bytes(ds, 0));
         }
     }
     return out;
@@ -649,24 +649,6 @@ ElfSpec typical(bool is64, int version = 3, Algo algo = Algo::Sha256) {
     bss.memsz = 0x1000;
     s.segs = {code, data, unused, bss};
     return s;
-}
-
-void expect_round_trip(const Bytes& file, const char* what) {
-    try {
-        const Elf e = parse_elf(file);
-        const Bytes back = build_elf(e);
-        if (back != Bytes(file.begin(), file.begin() + static_cast<std::ptrdiff_t>(e.consumed))) {
-            ++g_failures;
-            ++g_checks;
-            std::printf("  FAIL %s: the rebuilt image differs (%s)\n", what, e.tidy ? "tidy" : "not tidy");
-        } else {
-            ++g_checks;
-        }
-    } catch (const std::exception& ex) {
-        ++g_failures;
-        ++g_checks;
-        std::printf("  FAIL %s: %s\n", what, ex.what());
-    }
 }
 
 void test_elf_basic() {

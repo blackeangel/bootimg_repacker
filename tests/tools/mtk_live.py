@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Runs abr on the MediaTek images of mk_mtk.py and mk_gfh.py and judges the result with the independent readers of those scripts: the containers of the
 small images (md1img, logo, ...), the preloader (a chain of GFH headers), and the AOSP boot images whose kernel and ramdisk carry the MediaTek header (a
-header that is not the plain one is kept, a gzip stream that is cut short is told). For each: info, unpack, an untouched pack (byte for byte), an edit (sizes,
+header that is not the plain one is kept, a gzip stream that is cut short is told), and the sections that hold device trees (judged by dtc and a reader of the
+dtbo format written here). For each: info, unpack, an untouched pack (byte for byte), an edit (sizes,
 hashes, headers, padding made again; what was not touched stays as it was), and damaged images. The pictures of a logo need Pillow: without it those checks
 are left out, and the last line says so ("skipped"). One FAIL line per check that does not hold; exit status 1 when there is one.
 
@@ -206,6 +207,155 @@ with live.section('1d. logos'):
             raw = zlib.decompress(logo_streams(read(new))[0])
             live.check(len(raw) == 240 * 320 * 4 and set(raw[3::4]) == {128}, "logoalpha edited: every pixel still has alpha 128")
 
+# ---------------------------------------------------------------------------------------------------------------- 1e. device trees
+TREE_IMAGES = tuple(n for n in ("trees.img", "trees_odd.img") if os.path.exists(os.path.join(CONT, n)))
+with live.section('1e. device trees'):
+    # ---- a section that holds device trees (lk, tee: lk_main_dtb, lk_dtbo, spmc_dtb) is a folder of sources; the table of a dtbo is one source for each tree
+    if not TREE_IMAGES:
+        print("SKIP: sections that hold device trees (dtc is not installed: mk_mtk.py makes trees.img with it)")
+    else:
+        import subprocess
+
+        def dtc_compile(path):
+            r = subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", "-", path], capture_output=True)
+            return r.stdout if r.returncode == 0 else None
+
+        def dtc_source(blob):
+            r = subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dts", "-o", "-"], input=blob, capture_output=True)
+            return r.stdout.decode(errors="replace") if r.returncode == 0 else ""
+
+        def dtbo_table(table):
+            """-> (the header: magic, total, version, page size; [(tree, id, rev, custom)]) as Android's dtbo format has them, read here"""
+            magic, total, hsize, esize, count, eoff, page, version = struct.unpack_from(">8I", table, 0)
+            return (magic, total, version, page), [(table[o:o + n], i, r, (c0, c1, c2, c3))
+                                                   for n, o, i, r, c0, c1, c2, c3 in (struct.unpack_from(">8I", table, eoff + k * esize) for k in range(count))]
+
+        def fdt_trees(blob):
+            """the trees one behind the other (each is as long as its header says), and what follows"""
+            out, at = [], 0
+            while at + 8 <= len(blob) and blob[at:at + 4] == b"\xd0\x0d\xfe\xed":
+                n = struct.unpack_from(">I", blob, at + 4)[0]
+                out.append(blob[at:at + n])
+                at += n
+            return out, blob[at:]
+
+        orig = mk.parse(read(os.path.join(CONT, "trees.img")))
+        names = [x["name"] for x in orig]
+        live.check(names == ["lk_main_dtb", "cert1", "lk_dtbo", "spmc_dtb", "pair_dtb", "tail_dtb", "padded_dtb", "broken_dtb", "junk_dtbo", "last"], "trees.img: the sections as the independent reader sees them", str(names))
+        f = untouched(CONT, "trees.img", "mtk_image")
+        rc, text = live.run("unpack", "-i", os.path.join(CONT, "trees.img"), "-o", live.fresh("trees.u2"))
+        live.check("1 device tree as sources -> 00_lk_main_dtb/" in text and "table of device trees (dtbo), 2 device trees as sources -> 02_lk_dtbo/" in text,
+                   "trees: the summary says which sections are sources, and how many trees", text[:1500])
+        live.check("is kept as the file 07_broken_dtb" in text and "4379" in text, "trees: a section that begins like a tree and is none is kept as a file, and the note says why", text[:1500])
+        live.check("1 device tree as sources, 1 as a .dtb file" in text and "08_junk_dtbo/entry1.dtb" in text, "trees: a tree of a table that abr cannot read is a .dtb file, and the summary says so", text[:1500])
+
+        # what is where, judged by dtc: the source compiles to the tree that was in the image
+        live.check(dtc_compile(os.path.join(f, "00_lk_main_dtb", "entry0.dts")) == orig[0]["data"], "trees: the source of lk_main_dtb compiles (dtc) to the tree of the image")
+        table_head, table = dtbo_table(orig[2]["data"])
+        live.check(table_head[0] == 0xD7B7AB1E and len(table) == 2, "trees: the independent reader finds a dtbo table of two trees")
+        for k, (blob, ident, rev, custom) in enumerate(table):
+            live.check(dtc_compile(os.path.join(f, "02_lk_dtbo", "entry%d.dts" % k)) == blob, "trees: the source of dtbo entry %d compiles (dtc) to its tree" % k)
+        live.check(manifest_get(f, "section2_tree_format") == "dtbo" and manifest_get(f, "section2_tree_entry_count") == "2", "trees: the manifest says that lk_dtbo is a dtbo table of two entries")
+        live.check(manifest_get(f, "section2_tree_entry1_id") == "17" and manifest_get(f, "section2_tree_entry1_rev") == "2" and
+                   manifest_get(f, "section2_tree_entry1_extra") == "070000000000000000000000ffffffff", "trees: the id, the revision and the custom words of entry 1 are in the manifest")
+        live.check(manifest_get(f, "section3_tree_tail_zeros") == "100", "trees: the 100 zeros behind the tree of spmc_dtb are counted in the manifest")
+        pair, rest = fdt_trees(orig[4]["data"])
+        live.check(len(pair) == 2 and not rest and manifest_get(f, "section4_tree_count") == "2", "trees: two trees one behind the other are two sources")
+        for k in range(2):
+            live.check(dtc_compile(os.path.join(f, "04_pair_dtb", "entry%d.dts" % k)) == pair[k], "trees: the source %d of pair_dtb compiles (dtc) to its tree" % k)
+        live.check(read(os.path.join(f, "05_tail_dtb", "tail.bin")) == b"TAIL-NOT-ZEROS", "trees: bytes that are not zeros behind a tree are the file tail.bin of its folder")
+        live.check(os.path.exists(os.path.join(f, "06_padded_dtb", "entry0.dts")), "trees: a tree that dtc left free space in is a source, too")
+        live.check(read(os.path.join(f, "07_broken_dtb")) == orig[7]["data"] and not os.path.isdir(os.path.join(f, "07_broken_dtb")), "trees: the section with the header that lies is its file, byte for byte")
+        live.check(read(os.path.join(f, "08_junk_dtbo", "entry1.dtb")) == dtbo_table(orig[8]["data"])[1][1][0] and os.path.exists(os.path.join(f, "08_junk_dtbo", "entry0.dts")),
+                   "trees: the entry of the table that is no tree is the .dtb of its bytes, the other is a source")
+        live.check(read(os.path.join(f, "01_cert1")) == orig[1]["data"] and read(os.path.join(f, "09_last")) == orig[9]["data"], "trees: the sections that are no trees are their files")
+        live.check(not os.path.exists(os.path.join(f, "00_lk_main_dtb.bin")) and not os.path.exists(os.path.join(f, "02_lk_dtbo.bin")), "trees: no file of the sections that are made of sources")
+        live.check(manifest_get(f, "section0_file") is None and manifest_get(f, "section0_tree_count") == "1", "trees: a section of sources has no _file in the manifest")
+        rc, text = live.run("info", "-i", os.path.join(CONT, "trees.img"))
+        live.check("1 device tree (unpack makes sources of them)" in text and "a table of device trees (dtbo), 2 entries (unpack makes sources of them)" in text and
+                   "begins like a device tree, but is none" in text and "unpack keeps it as a file" in text, "trees: info says what each section holds, and what unpack will do", text[:2500])
+        live.check("folder 00_lk_main_dtb/" in live.run("unpack", "-i", os.path.join(CONT, "trees.img"), "-o", live.fresh("trees.u3"))[1], "trees: the layout of unpack names the folder of a section of sources")
+
+        # the name of a section says nothing: the first bytes do
+        fo = untouched(CONT, "trees_odd.img", "mtk_image")
+        live.check(os.path.exists(os.path.join(fo, "00_md1_whatever", "entry0.dts")) and os.path.exists(os.path.join(fo, "01_whatever_dtbo", "entry1.dts")) and os.path.isfile(os.path.join(fo, "02_lk")),
+                   "trees_odd: sections are sources by what they hold, not by their names (and three bytes of a magic are no tree)")
+
+        # a source that is written differently and says the same: the image does not change (the comment and the blank lines are for the reader, not for the bytes)
+        out = live.fresh("trees.same")
+        live.run("unpack", "-i", os.path.join(CONT, "trees.img"), "-o", out)
+        for rel in ("00_lk_main_dtb/entry0.dts", "02_lk_dtbo/entry1.dts", "04_pair_dtb/entry0.dts"):
+            text = read(os.path.join(out, rel)).decode()
+            write(os.path.join(out, rel), ("// looked at by a person\n\n" + text.replace("\t", "    ") + "\n\n").encode())
+        new = live.fresh("trees.same.img")
+        rc, text = live.run("pack", "-i", out, "-o", new)
+        live.check(rc == 0 and same_bytes(os.path.join(CONT, "trees.img"), new), "trees: sources written differently (a comment, spaces for tabs) that say the same make the image that was", text[-300:])
+
+        # ... and the edit: a new property, a new node, a changed value; the sizes, the table and the padding of the sections made again
+        out = live.fresh("trees.edit")
+        live.run("unpack", "-i", os.path.join(CONT, "trees.img"), "-o", out)
+
+        def edit(rel, old, new):
+            path = os.path.join(out, rel)
+            text = read(path).decode()
+            live.check(old in text, "trees edit: %s has the text that is changed" % rel, text[:300])
+            write(path, text.replace(old, new, 1).encode())
+
+        edit("00_lk_main_dtb/entry0.dts", 'model = "mt-main";', 'model = "mt-main-edited";\n\tnew-prop-top = <1 2 3>;')
+        path = os.path.join(out, "00_lk_main_dtb", "entry0.dts")  # (a node goes behind the properties of its parent: before the last '};')
+        text = read(path).decode().rstrip()
+        live.check(text.endswith("};"), "trees edit: the source of lk_main_dtb ends with the root node", text[-60:])
+        write(path, (text[:-2] + "\tnew-node {\n\t\treg = <1 2 3>;\n\t};\n};\n").encode())
+        edit("02_lk_dtbo/entry1.dts", 'status = "disabled";', 'status = "okay";\n\t\t\tnew-prop = <0x1 0x2 0x3>;')
+        edit("04_pair_dtb/entry1.dts", 'model = "mt-pair-b";', 'model = "mt-pair-b-edited-and-longer";')
+        new = live.fresh("trees.edited")
+        rc, text = live.run("pack", "-i", out, "-o", new)
+        if live.check(rc == 0, "trees: pack after three trees were edited", text[-500:]):
+            d = read(new)
+            secs = mk.parse(d)
+            live.check([x["name"] for x in secs] == names and all(x["header_at"] % 16 == 0 for x in secs) and secs[-1]["last"] and not any(x["last"] for x in secs[:-1]),
+                       "trees edited: the same ten sections, headers on multiples of 16, the last one says so")
+            src0 = dtc_source(secs[0]["data"])
+            live.check('model = "mt-main-edited";' in src0 and "new-prop-top" in src0 and "new-node" in src0 and len(secs[0]["data"]) > len(orig[0]["data"]),
+                       "trees edited: lk_main_dtb is the edited tree (dtc reads the edit), and it is longer")
+            live.check(secs[0]["data"][:4] == b"\xd0\x0d\xfe\xed" and struct.unpack_from(">I", secs[0]["data"], 4)[0] == len(secs[0]["data"]), "trees edited: the tree is whole, its size is the size of the section")
+            head2, table2 = dtbo_table(secs[2]["data"])
+            live.check(head2[0] == 0xD7B7AB1E and head2[1] == len(secs[2]["data"]) and head2[2:] == table_head[2:] and len(table2) == 2, "trees edited: lk_dtbo is a table of two: its total size is its size, its version and page size are the ones it had")
+            live.check([(i, r, c) for _, i, r, c in table2] == [(i, r, c) for _, i, r, c in table], "trees edited: the id, the revision and the custom words of each entry are the ones it had")
+            live.check(table2[0][0] == table[0][0], "trees edited: entry 0 of the table is the tree that it was")
+            live.check("new-prop" in dtc_source(table2[1][0]) and 'status = "okay";' in dtc_source(table2[1][0]), "trees edited: entry 1 of the table is the edited tree")
+            live.check(secs[3]["data"] == orig[3]["data"], "trees edited: spmc_dtb is what it was, the tree and the 100 zeros")
+            pair2, rest2 = fdt_trees(secs[4]["data"])
+            live.check(len(pair2) == 2 and not rest2 and pair2[0] == pair[0] and "mt-pair-b-edited-and-longer" in dtc_source(pair2[1]), "trees edited: pair_dtb has its first tree as it was and the edited second behind it")
+            live.check(all(secs[i]["data"] == orig[i]["data"] for i in (1, 5, 6, 7, 8, 9)), "trees edited: the sections that were not touched are the bytes they were")
+            live.check(d[secs[-1]["at"] + secs[-1]["size"]:] == b"\xff" * 13, "trees edited: the bytes behind the last section are kept")
+
+        # refusals: a source with an error names its file and the line, a missing source its name, a section that is a file and sources at once is told
+        out = live.fresh("trees.bad")
+        live.run("unpack", "-i", os.path.join(CONT, "trees.img"), "-o", out)
+        path = os.path.join(out, "00_lk_main_dtb", "entry0.dts")
+        write(path, read(path).replace(b'model = "mt-main";', b'model = "mt-main"\n'))  # the ';' is gone
+        rc, text = live.run("pack", "-i", out, "-o", live.fresh("trees.bad.img"))
+        live.check(rc != 0 and "entry0.dts" in text and "line" in text, "trees: a source with a ';' missing is refused with the file and a line", text[-400:])
+        out = live.fresh("trees.gone")
+        live.run("unpack", "-i", os.path.join(CONT, "trees.img"), "-o", out)
+        os.remove(os.path.join(out, "02_lk_dtbo", "entry1.dts"))
+        rc, text = live.run("pack", "-i", out, "-o", live.fresh("trees.gone.img"))
+        live.check(rc != 0 and "entry1.dts" in text, "trees: a source that is not there is refused, and named", text[-400:])
+        out = live.fresh("trees.both")
+        live.run("unpack", "-i", os.path.join(CONT, "trees.img"), "-o", out)
+        write(os.path.join(out, "raw.bin"), b"raw bytes")
+        manifest_set(out, "section0_file", "raw.bin")
+        rc, text = live.run("pack", "-i", out, "-o", live.fresh("trees.both.img"))
+        live.check(rc != 0 and "section0_file" in text and "either a file or" in text, "trees: a section that has a file and sources in the manifest is refused, with both keys named", text[-500:])
+        # (the sources are for the person to take out: without them, the file is the section)
+        for key in ("section0_tree_count", "section0_tree0_file", "section0_tree0_text_hash"):
+            manifest_set(out, key, None)
+        new = live.fresh("trees.rawed.img")
+        rc, text = live.run("pack", "-i", out, "-o", new)
+        if live.check(rc == 0, "trees: a section whose sources are taken out of the manifest is the file that the manifest names", text[-400:]):
+            live.check(mk.parse(read(new))[0]["data"] == b"raw bytes", "trees: ... and the section holds the bytes of that file")
+
 # ======================================================================================================== 2. the preloader (GFH chain)
 with live.section('2. the preloader (GFH chain)'):
     def preloader(path):
@@ -374,7 +524,7 @@ with live.section('3. boot images with the MediaTek header'):
 # ======================================================================================================================= 4. damaged images
 with live.section('4. damaged images'):
     runs = 0
-    for directory, names in ((CONT, CONTAINERS), (GFH, PRELOADERS), (BOOT, ("boot_plain.img", "boot_odd.img", "boot_cut.img"))):
+    for directory, names in ((CONT, CONTAINERS + TREE_IMAGES), (GFH, PRELOADERS), (BOOT, ("boot_plain.img", "boot_odd.img", "boot_cut.img"))):
         for name in names:
             runs += live.damaged(name, read(os.path.join(directory, name)), seed=20261113, head=0x1200)
 print("damaged-image runs: %d" % runs)

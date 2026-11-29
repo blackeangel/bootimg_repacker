@@ -83,7 +83,7 @@ Bytes rgba_pattern(uint32_t w, uint32_t h, uint32_t seed) {
 }
 
 void test_roundtrip() {
-    for (const auto [w, h] : {std::pair<uint32_t, uint32_t>{1, 1}, {7, 5}, {64, 33}, {300, 2}, {2, 300}}) {
+    for (const auto& [w, h] : {std::pair<uint32_t, uint32_t>{1, 1}, {7, 5}, {64, 33}, {300, 2}, {2, 300}}) {
         png::Image img;
         img.width = w;
         img.height = h;

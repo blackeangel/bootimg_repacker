@@ -16,8 +16,6 @@ namespace abr {
 namespace {
 constexpr size_t kVbmetaHeaderSize = 256;
 constexpr size_t kAvbFooterSize = 64;
-constexpr uint32_t kAvbMagic4 = 0x41564230;   // "AVB0" read as a big-endian u32, for readability only
-constexpr uint32_t kAvbFooterMagic4 = 0x41564266;  // "AVBf"
 
 struct AlgoParams {
     size_t hash_size;  // the digest in the authentication block (0: none, ML-DSA signs the bytes themselves)

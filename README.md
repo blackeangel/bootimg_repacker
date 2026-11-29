@@ -30,7 +30,7 @@ build-time contents:
 | Rockchip KRNL | Rockchip's `kernel.img` and `boot.img` (`"KRNL"`, the size, a kernel or a gzip cpio ramdisk, Rockchip's own CRC) |
 | ASUS blob | the `"MSM-RADIO-UPDATE"` blobs of ASUS Tegra tablets (what `blobpack` writes), with or without the `-SIGNED-BY-SIGNBLOB-` signing header |
 | Intel OSIP | the boot images that Android Image Kitchen opens with `mboot`: an OSIP header (or none), a signature (or none), the cmdline, a bootstub, the kernel and a gzip ramdisk |
-| MediaTek partition image | `md1img.img` (the modem), `logo.bin`, and the other small images that have MediaTek's 512-byte partition header (`lk`, `tee`, `scp`, `sspm`, `spmfw`, ...); see below |
+| MediaTek partition image | `md1img.img` (the modem), `logo.bin`, and the other small images that have MediaTek's 512-byte partition header (`lk`, `tee`, `scp`, `sspm`, `spmfw`, ...), the device trees in them as `.dts`; see below |
 | MediaTek preloader | `preloader.bin`, the loader of the boot ROM: a chain of GFH headers, the code, a signature; see below |
 | Qualcomm MBN | the secure-boot images of Qualcomm (`sbl1`/`xbl`, `tz`, `hyp`, `rpm`, `aboot`, ...), flat (header versions 3, 5, 6, 7 and the SBL header) or an ELF with a hash segment; see below |
 | splash and logo pictures | Qualcomm's `SPLASH!!`, the `SPLASH LOGO!` image of OPPO / realme / OnePlus, the `LOGO!!!!` image of Xiaomi, Motorola's `MotoLogo`: every picture comes out as a PNG or BMP file; see below |
@@ -620,7 +620,7 @@ every field that `abr` has no name for, so that nothing is lost that it does not
 
 | `format:` | what it is | what `unpack` writes |
 |---|---|---|
-| `mtk_image` | MediaTek's partition image: sections, each a header of 512 bytes (magic `0x58881688`) and its data -- the modem `md1img.img` (`md1rom`, `md1dsp`, ...), `logo.bin`, and the other small images that have this header (`lk`, `tee`, `scp`, `sspm`, `spmfw`, ...) | a file for every section; for a logo a folder of PNG pictures |
+| `mtk_image` | MediaTek's partition image: sections, each a header of 512 bytes (magic `0x58881688`) and its data -- the modem `md1img.img` (`md1rom`, `md1dsp`, ...), `logo.bin`, and the other small images that have this header (`lk`, `tee`, `scp`, `sspm`, `spmfw`, ...) | a file for every section; for a logo a folder of PNG pictures, for a device tree (`lk_main_dtb`, `lk_dtbo`, `spmc_dtb`) a folder of `.dts` sources |
 | `mtk_preloader` | the loader that the boot ROM of a MediaTek chip runs (`preloader.bin`, `preloader_<project>.bin`): a chain of GFH headers, the code, a signature | `device.bin`, `headers.bin`, `loader.bin`, `signature.bin` |
 | `mbn` | the secure-boot images of Qualcomm (`sbl1`/`xbl`, `tz`, `hyp`, `rpm`, `aboot`/`appsboot`, `devcfg`, `keymaster`, ...) in the flat form: the header (versions 3, 5, 6, 7 and the SBL header), the code, a signature, a certificate chain | `code.bin`, `signature.bin`, `cert_chain.bin`, `metadata*.bin` |
 | `mbn_elf` | the same as an ELF file whose hash segment holds the header and the hash of every segment | the data of every segment, `seg<N>.bin` |
@@ -693,6 +693,28 @@ that has not the size of the picture it replaces is packed with a warning (the l
 (PNG is read and written by `abr` itself, no library: every colour type and bit depth of the format, interlaced files too, 8-bit RGB or
 RGBA written.)
 
+**A section that holds device trees** -- `lk_main_dtb` and `lk_dtbo` of `lk`, `spmc_dtb` of `tee` -- is found by what its first bytes are (a
+flattened tree, `d0 0d fe ed`, or a table of Android's dtbo format, `d7 b7 ab 1e`), whatever its name says, and comes out as sources, the
+way the trees of a boot image do (see *Device trees*): a folder `NN_<name>/` with an `entry<N>.dts` for every tree.
+
+```
+abr unpack -i lk.img -o lk
+lk/
+  00_lk  01_cert1  03_bl2_ext  06_aee  ...            the data of the sections
+  09_lk_main_dtb/entry0.dts                           a tree: its source
+  12_lk_dtbo/entry0.dts  entry1.dts ...               a dtbo table: a source for each of its trees
+```
+
+The manifest has `section<N>_tree_count` and `section<N>_tree<K>_file` (for a table: `section<N>_tree_format=dtbo`, `_tree_version`,
+`_tree_page_size`, `_tree_entry_count` and, for every entry, `_tree_entry<K>_id`, `_rev`, `_extra` -- its four custom words -- and `_file`);
+what follows the last tree is `section<N>_tree_tail_zeros`, or the file `tail.bin` of the folder. `pack` compiles the sources and works out
+from them the size of the section, the table of a dtbo, the alignment and the headers of the container: a tree may grow. A section that
+begins like a tree and is none (a header that lies about the size) stays the file of the section, with a note, and so does one that `abr`
+cannot write again byte for byte; an entry of a dtbo table that is no tree stays a `.dtb` file beside the sources. To make a section a file
+again, take its `section<N>_tree_*` keys out of the manifest and name the file with `section<N>_file` (a manifest that has both is refused).
+The certificates that follow a section of `lk` or `tee` (`cert1`, `cert2`) vouch for the section before them: `abr` keeps them as they
+are and cannot sign them, so an edited section is no longer the one they were made for, and a boot loader that checks them will not take it.
+
 **A boot image with an MTK sub-header** on the kernel or the ramdisk keeps the header in the manifest: `<part>_mtk_name` (`KERNEL`,
 `ROOTFS`), and, when the header is not the plain one (the magic, the size, the name, `0xFF`), `<part>_mtk_header_file` -- the header as a
 file, which `pack` puts back with the size it declares worked out again -- and `<part>_mtk_size_extra`, the bytes the component holds
@@ -702,8 +724,11 @@ beyond the size the header declared.
 
 The loader that the boot ROM of a MediaTek chip reads from the boot partition of the flash and runs before anything else. A preloader
 file is a chain of GFH headers (`FILE_INFO`, `BL_INFO`, `BROM_CFG`, `ANTI_CLONE`, `BROM_SEC_CFG`, `BL_SEC_KEY`, ...), the code and a
-signature, and it begins either with the chain at once or with a device header (`EMMC_BOOT`, `SF_BOOT`, `SDMMC_BOOT`) and a BRLYT
-record that put the chain at 0x800 (of the five real preloaders tried, three are of the first kind and two of the second). `abr info`
+signature, and it begins either with the chain at once or with a device header (`EMMC_BOOT`, `SF_BOOT`, `SDMMC_BOOT`: 0x200 bytes, and a BRLYT
+record that puts the chain at 0x800; `UFS_BOOT`: a header of 0x1000 bytes, the BRLYT inside it, and the chain at 0x1000). Of the eight real
+preloaders tried, five are of the first kind, two have the header of eMMC and one that of UFS. The size that the BRLYT gives is the size of the
+file, or where the headers begin plus the `total_size` of FILE_INFO, or (the preloader of a UFS phone) where they begin plus its `max_size`: `abr`
+takes the one that the image has (`brlyt_basis` in the manifest) and keeps it when the loader changes size. `abr info`
 reads the headers out in the words of the definitions and says where the code is (the load address plus the jump offset):
 
 ```
@@ -727,6 +752,33 @@ made again, so that it matches the loader you edited. The other kinds of signatu
 preloaders carry) are kept as they were: `abr` does not know how they are made, and `pack` warns that the edited image is not the one
 they came with and that a boot ROM that checks them will not accept it. `max_size` of FILE_INFO is checked: an image bigger than it is
 warned about, not changed.
+
+### MediaTek: the images of a real phone
+
+Thirty files from the firmware of one MediaTek phone (the `lk_main_dtb` of its `lk` says `model = "MT6897"`) were tried: `abr info`, `unpack`,
+and `pack` of the folder `unpack` made, the result compared with the file. **Twenty-nine unpack and pack back to the same bytes.** The
+thirtieth, `mcf_ota.img`, is an ext4 file system: `abr` names it and does not open it (file systems are out of scope). What each of the others
+is, and what `unpack` makes of it:
+
+| image | what it is | what `unpack` writes |
+|---|---|---|
+| `preloader.img`, `preloader_raw.img`, `preloader_lj9_h972.bin` | the preloader: a GFH chain (`FILE_INFO`, `BL_INFO`, `BROM_CFG`, `ANTI_CLONE`, `BROM_SEC_CFG`), the loader, a signature of kind 5; the first has the `UFS_BOOT` device header, the other two begin with the chain | `loader.bin`, `headers.bin`, `signature.bin` (and `device.bin`) |
+| `lk.img` | 15 sections: `lk`, `bl2_ext`, `aee`, `lk_main_dtb` and `lk_dtbo`, each followed by two certificates | a file for each section, the two device trees as `09_lk_main_dtb/entry0.dts` and `12_lk_dtbo/entry0.dts` |
+| `tee.img` | `atf`, `tee` and `spmc_dtb` (an FF-A manifest, a device tree), with certificates | files, and `06_spmc_dtb/entry0.dts` |
+| `gz.img` | `gz`, `mkp_service` and `unmap2` (ARM64 ELF files), with certificates | files |
+| `scp.img`, `vcp.img`, `sspm.img`, `mcupm.img`, `gpueb.img`, `apusys.img` | the firmware of the processors of MediaTek's tinysys (`tinysys-<name>-RV33_A` or `-RV55_A`, with `_dram` and `_xfile` sections), with certificates | files; the data is not readable (every byte value about equally likely: encrypted or compressed, and no key or format is known) and stays bytes |
+| `audio_dsp.img` | the six sections of the two HiFi3 DSPs (`hifi3_a_dram`, `_iram`, `_sram`, `hifi3_b_...`), each with two certificates | files |
+| `ccu.img`, `dpm.img`, `mvpu_algo.img`, `pi_img.img`, `spmfw.img`, `tkv.img`, `connsys_bt.img`, `connsys_gnss.img`, `connsys_wifi.img` | one to three firmware sections with certificates (`spmfw` begins with the `3MPS` header of the power manager's firmware) | files |
+| `modem.img` | 23 sections: `md1rom`, `md1drdi`, `md1dsp`, the filters, the debug databases, `md1_mdmlayout`, `md1_file_map` | files; the LZMA streams of `md1_dbginfo` and `md1_dbginfodsp` and the gzip stream of `md1_mddbmetaodb` (an XML text) are taken off and put back at the level they had |
+| `logo.img` | a table of 61 pictures in `bgra8888` | `00_logo/img-NNN.png`; 11 pictures of a size `abr` does not know stay `img-NNN.bin` |
+| `vbmeta.img`, `vbmeta_system.img`, `vbmeta_vendor.img` | AVB vbmeta, filled with zeros up to the size of the partition | the header's fields and the descriptors; the fill is kept (`pad_to`) |
+| `dtbo.img` | an Android dtbo table of one tree, and an AVB hash footer | `entry0.dts`, the footer's descriptors |
+| `init_boot.img` | a boot image of header version 4: a ramdisk (LZ4) and an AVB hash footer | `ramdisk/` with its 24 entries |
+
+What stays bytes is what `abr` has no format for: the firmware of the processors and of the connectivity chips, the encrypted sections of the
+tinysys and the DSPs, the `xfile` sections (a 24-byte header, the magic `0x58901690`, the data, and a trailer of `END` and a hash), the
+containers of the modem's debug databases (`CATICTNR` in `md1_dbginfo*`, `CATD` in `md1_mddb`). `md1dsp` is itself a GFH image (a `FILE_INFO` header, one
+header more, the DSP's code): the file of that section, given to `abr unpack`, is opened as a `mtk_preloader` and packs back to the same bytes.
 
 ### Qualcomm: MBN images (secure boot)
 
@@ -1150,6 +1202,12 @@ cmake --build build -j
 ./build/abr
 ```
 
+**Clang is the reference compiler.** It is the stricter of the two, and a source that it accepts without a warning has not been a problem
+for GCC either: the code is written to the syntax and the rules that Clang enforces (`-Wall -Wextra -Wpedantic`, which the build turns on
+for the code of `abr`, not for the libraries it fetches), and new code is built with Clang first. `-DABR_WERROR=ON` makes a warning an
+error; the CI does so for the Linux builds with both `g++-14` and `clang-20`, so a warning that one of them gives is a red build, not a
+note in a log.
+
 `-DABR_STATIC_BINARY=ON` produces a single binary with no shared
 library dependencies (verify with `ldd build/abr` -> "not a dynamic
 executable"). Omit it for a normal dynamically-linked build during
@@ -1445,9 +1503,11 @@ read what `abr` wrote with readers of their own. `livelib.py` is their harness: 
 
 - `mtk_live.py`: containers (an md1img-like one with a gzip section, an older header, a 512-byte alignment, the fill up to the size of a
   partition, sections that grow and shrink), logos in `bgra8888` and `rgb565` and with a constant alpha (Pillow reads the PNG pictures
-  that `unpack` wrote and makes the ones that `pack` is given), preloaders (an independent reader of the GFH chain and of the SHA-256 of
-  the image, and the warning for a signature `abr` cannot make), and boot images whose kernel and ramdisk carry an MTK sub-header that
-  is plain, odd, cut short or whole.
+  that `unpack` wrote and makes the ones that `pack` is given), sections that hold device trees (one tree, a dtbo table, two trees one
+  behind the other, zeros or bytes behind a tree, a tree with free space, a header that lies, a table whose entry is no tree; `dtc` and a
+  reader of the dtbo format judge the sources and the edited image), preloaders (an independent reader of the GFH chain and of the SHA-256
+  of the image, with the device headers of eMMC, SF and UFS, and the warning for a signature `abr` cannot make), and boot images whose
+  kernel and ramdisk carry an MTK sub-header that is plain, odd, cut short or whole.
 - `mbn_live.py`: flat images of every header version and ELF32 and ELF64 images with a hash segment (the hashes made by `hashlib`, the
   certificate chains by `cryptography`), padded, paged and gzip-compressed variants, and the files that are not MBN images (a split
   `.mdt`, an ELF that is no hash-segment image).
@@ -1491,17 +1551,19 @@ not have them those checks are skipped with a note, and `ABR_REQUIRE_ORACLES` ma
 
 What has **not** been done for these images:
 
-- No `md1img`, `logo`, `lk`, `tee`, ... of a MediaTek phone and no MBN image of a Qualcomm phone was at hand, and none of the OPLUS,
-  Xiaomi and Motorola picture images: the tests build them from the layouts of the sources. A real image that those layouts do not
+- No MBN image of a Qualcomm phone was at hand, and none of the OPLUS, Xiaomi and Motorola picture images: the tests build them from the
+  layouts of the sources. The small images of a MediaTek phone were at hand for one phone only (the thirty files above, none of them in the
+  repository): the `md1img` of other chips, other `logo` tables and other headers may differ. A real image that the layouts do not
   describe is refused with the reason or kept as bytes, not guessed -- and may well exist.
-- The real images that were tried are five MediaTek preloaders (from the loader collection of the public mtkclient project, which is not
-  part of this repository; each unpacks and packs again to the same bytes), two sample `SPLASH!!` images of Qualcomm's own
+- The real images that were tried are the thirty files of that phone (three of them preloaders) and five more MediaTek preloaders (from
+  the loader collection of the public mtkclient project, which is not part of this repository); each unpacks and packs again to the same
+  bytes. Two sample `SPLASH!!` images of Qualcomm's own
   (`mm_splash.img` and `lp_splash.img`: raw pixels, the same), one QCDT table (the boot image of a device with lk2nd), and the real device
   dumps mentioned above. The other 833 files of the mtkclient collection are the `MTK_BLOADER_INFO` record on its own, not a loader
   image: `abr` says so and does not unpack them.
 - The SHA-256 trailer of a GFH preloader was checked on the images the tests build, not on a real one: the five real preloaders carry the
-  signatures of `sig_type` 3 and 5, which `abr` keeps as they are. `abr` cannot sign an MBN image or make any signature of a preloader
-  but the SHA-256 one.
+  signatures of `sig_type` 3 and 5, which `abr` keeps as they are (so do the three of the phone). `abr` cannot sign an MBN image or make any
+  signature of a preloader but the SHA-256 one.
 - The `SPLASH!!` image that holds several pictures is as the analysis of Magic-Splash-Wand describes it. The RLE24 writer equals a
   transcription of `logo_gen.py`, but for a picture one pixel wide, where it makes other bytes that decode to the same picture. The `DDPH`
   preamble of an OPLUS image is kept as it is, not checked. A Motorola image has to be given PNG files of the size of the pictures
@@ -1558,6 +1620,9 @@ Two smaller gaps:
 - Hard links in a ramdisk's cpio archive (the ramdisk then stays one
   `ramdisk.cpio`); a directory tree is made for `newc`/`crc` archives only.
 - Sony SIN is read, and never written (the container is Sony's); SIN v4 and v5 are not read. See `PROGRESS.md` for the plan.
+- The firmware inside the small MediaTek images (tinysys, HiFi3, ccu, pi_img, the connectivity chips), the `xfile` sections and the
+  `CATICTNR`/`CATD` containers of the modem's debug databases are kept as bytes: `abr` knows no format for them, and some of them are
+  encrypted. `info` lists them with their sizes, and `unpack` writes them as files.
 - File systems in the small partitions: a FAT image (the modem partition of a Qualcomm phone, `NON-HLOS.bin`, is one) and a GPT are
   recognised and explained, not opened -- `abr` has no FAT reader (7-Zip or mtools open such an image).
 - Qualcomm's split images (the `.mdt` file and its `.bNN` pieces) are refused with the reason, and so is the NAND form of the SBL

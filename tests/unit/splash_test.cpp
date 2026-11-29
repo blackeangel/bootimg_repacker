@@ -116,12 +116,6 @@ bool rle24_rows_ok(const Bytes& stream, uint32_t width, uint32_t height) {
     return x == 0 && rows == height;
 }
 
-Bytes cat(std::initializer_list<Bytes> parts) {
-    Bytes out;
-    for (const Bytes& p : parts) out.insert(out.end(), p.begin(), p.end());
-    return out;
-}
-
 void put32(Bytes& d, size_t at, uint32_t v) {
     for (int i = 0; i < 4; ++i) d[at + i] = static_cast<uint8_t>(v >> (8 * i));
 }

@@ -28,7 +28,6 @@ constexpr size_t kPreambleV21 = 112;         // 2.1: + the vmlinuz header's addr
 constexpr size_t kPreambleV22 = 116;         // 2.2: + the flags
 constexpr size_t kPreambleSigAt = 8;         // the descriptor of the preamble's signature
 constexpr size_t kBodySigAt = 72;            // the descriptor of the body's signature
-constexpr size_t kSignatureDescriptorSize = 24;
 
 uint32_t get32(const Bytes& d, size_t off) {
     return uint32_t(d[off]) | uint32_t(d[off + 1]) << 8 | uint32_t(d[off + 2]) << 16 | uint32_t(d[off + 3]) << 24;

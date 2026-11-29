@@ -702,8 +702,8 @@ void test_elf_elftool_layout() {
 struct ElfEdit {
     const char* what;
     size_t grow = 0;                    // bytes added to the kernel
-    std::optional<uint64_t> new_addr;   // the kernel's new address
-    std::optional<uint16_t> machine;
+    std::optional<uint64_t> new_addr = std::nullopt;   // the kernel's new address
+    std::optional<uint16_t> machine = std::nullopt;
 };
 
 void test_elf_kept_layout() {

@@ -1506,11 +1506,11 @@ Bytes load_trees(const Manifest& m, const fs::path& dir, const std::string& pref
 }
 
 // What follows the table or the last tree of a section (the zeros that fill it up, or whatever it is): a count of zeros, or a file.
-void save_section_tail(Manifest& m, const fs::path& dir, const std::string& key, const Bytes& section, size_t consumed) {
+void save_section_tail(Manifest& m, const fs::path& dir, const std::string& key, const Bytes& section, size_t consumed, const std::string& subdir = {}) {
     if (consumed >= section.size()) return;
     const Bytes rest(section.begin() + static_cast<std::ptrdiff_t>(consumed), section.end());
     if (std::all_of(rest.begin(), rest.end(), [](uint8_t b) { return b == 0; })) m.set_u64(key + "_tail_zeros", rest.size());
-    else save_raw(m, dir, key + "_tail", rest, key + "/tail.bin");
+    else save_raw(m, dir, key + "_tail", rest, (subdir.empty() ? key : subdir) + "/tail.bin");
 }
 
 void load_section_tail(const Manifest& m, const fs::path& dir, const std::string& key, Bytes& section) {
@@ -1584,39 +1584,49 @@ DtboImage load_dtbo_table(const Manifest& m, const fs::path& dir, const std::str
     return img;
 }
 
-// A section of a boot or vendor_boot image that holds device trees -- the dtb section (header v2 and vendor_boot), the recovery_dtbo (header v1
-// and v2) -- is unpacked as what it is made of, when abr can write it again byte for byte:
-//   * device trees one behind the other (a dtb): `<key>_count`, `<key>_align` or `<key><N>_pad`, and a source for each in <key>/entry<N>.dts;
+// A section of an image that holds device trees -- the dtb section of a boot or vendor_boot image (header v2 and vendor_boot), the recovery_dtbo (header
+// v1 and v2), a section of a MediaTek image (lk, tee) -- is unpacked as what it is made of, when abr can write it again byte for byte:
+//   * device trees one behind the other (a dtb): `<key>_count`, `<key>_align` or `<key><N>_pad`, and a source for each in <subdir>/entry<N>.dts;
 //   * a dtbo table (magic d7 b7 ab 1e): `<key>_format=dtbo`, the keys of the table (`<key>_entry0_id`, ...) and a source for each tree;
-// and what follows the last of them (<key>_tail_zeros, or <key>_tail_file); any other section is the file `<key>` (the recovery_dtbo:
-// recovery_dtbo.img).
-void save_tree_section(Manifest& m, const fs::path& dir, const std::string& key, const Bytes& section, const std::string& raw_file) {
-    if (section.empty()) return;
-    if (section.size() >= 4 && section[0] == 0xd7 && section[1] == 0xb7 && section[2] == 0xab && section[3] == 0x1e) {
-        try {
+// and what follows the last of them (<key>_tail_zeros, or <key>_tail_file). try_save_tree_section() says false, and records nothing, for a section
+// that is not that (`why` is what stopped it, when it is more than "no device tree"); save_tree_section() keeps such a section as the file `<key>`
+// (the recovery_dtbo: recovery_dtbo.img), and a MediaTek image keeps it as the file of its section.
+bool try_save_tree_section(Manifest& m, const fs::path& dir, const std::string& key, const std::string& subdir, const Bytes& section, std::string& why) {
+    why.clear();
+    if (section.empty()) return false;
+    const bool had_folder = fs::exists(dir / subdir);
+    Manifest trial = m;  // (what a try that fails leaves behind -- keys and files -- is taken back, so that the caller can keep the section as a file)
+    try {
+        if (section.size() >= 4 && section[0] == 0xd7 && section[1] == 0xb7 && section[2] == 0xab && section[3] == 0x1e) {
             const DtboImage table = DtboImage::parse(section);
             const Bytes whole(section.begin(), section.begin() + static_cast<std::ptrdiff_t>(table.consumed));
             if (table.build() != whole) throw FormatError("abr cannot write the table again byte for byte");
-            m.set(key + "_format", "dtbo");
-            save_dtbo_table(m, dir, key + "_", key, table);
-            save_section_tail(m, dir, key, section, table.consumed);
-            return;
-        } catch (const FormatError& e) {
-            note("the " + key + " of this image is kept as the file " + raw_file + ": " + e.what());
+            trial.set(key + "_format", "dtbo");
+            save_dtbo_table(trial, dir, key + "_", subdir, table);
+            save_section_tail(trial, dir, key, section, table.consumed, subdir);
+        } else {
+            const FdtBlobs split = split_fdt_blobs(section);
+            if (split.blobs.empty()) return false;
+            save_trees(trial, dir, key, subdir, split);
+            save_section_tail(trial, dir, key, section, split.consumed, subdir);
         }
-    } else {
-        FdtBlobs split;
-        try {
-            split = split_fdt_blobs(section);
-        } catch (const FormatError& e) {
-            note("the " + key + " of this image is kept as the file " + raw_file + ": " + e.what());
-        }
-        if (!split.blobs.empty()) {
-            save_trees(m, dir, key, key, split);
-            save_section_tail(m, dir, key, section, split.consumed);
-            return;
-        }
+        m = std::move(trial);
+        return true;
+    } catch (const FormatError& e) {
+        why = e.what();
     }
+    if (!had_folder) {
+        std::error_code ec;
+        fs::remove_all(dir / subdir, ec);
+    }
+    return false;
+}
+
+void save_tree_section(Manifest& m, const fs::path& dir, const std::string& key, const Bytes& section, const std::string& raw_file) {
+    if (section.empty()) return;
+    std::string why;
+    if (try_save_tree_section(m, dir, key, key, section, why)) return;
+    if (!why.empty()) note("the " + key + " of this image is kept as the file " + raw_file + ": " + why);
     save_raw(m, dir, key, section, raw_file);
 }
 
@@ -3604,6 +3614,11 @@ void print_avb_footer_info(const AvbFooter& f, const Bytes& host) {
 // pictures -- the logo -- becomes a folder of PNG files, `<NN>_<name>/img-000.png` and so on; a picture whose pixels are not a size that is
 // known stays a file of its pixels as they are, so that nothing is lost. A picture, like any other component, is put back as the very bytes it
 // was when its file is unchanged.
+//
+// A section that is a device tree (the lk's `lk_main_dtb`, the `spmc_dtb` of the tee) or a table of them (the `lk_dtbo`) becomes a folder of sources, the
+// same as the dtb of a boot image: `<NN>_<name>/entry0.dts` (and `entry1.dts`, ... for a table), which `pack` compiles again, the manifest keys being
+// `section<i>_tree_*` (device trees, device trees one behind the other: `_tree_count`; a dtbo table: `_tree_format=dtbo`). What is not a tree, or
+// what abr cannot write byte for byte again, stays the file it was.
 
 std::string mtk_section_prefix(size_t i) { return "section" + std::to_string(i); }
 std::string mtk_picture_prefix(size_t section, size_t k) { return mtk_section_prefix(section) + "_p" + std::to_string(k); }
@@ -3628,6 +3643,13 @@ std::string mtk_picture_file_name(const std::string& folder, size_t k, size_t co
     if (number.size() < width) number.insert(0, width - number.size(), '0');
     return folder + "/img-" + number + (png ? ".png" : ".bin");
 }
+
+// Whether a section begins like a device tree (the magic d0 0d fe ed) or like a table of them (d7 b7 ab 1e): whether it is worth the try.
+bool starts_like_trees(const Bytes& b) {
+    return b.size() >= 4 && ((b[0] == 0xd0 && b[1] == 0x0d && b[2] == 0xfe && b[3] == 0xed) || (b[0] == 0xd7 && b[1] == 0xb7 && b[2] == 0xab && b[3] == 0x1e));
+}
+
+std::string mtk_tree_prefix(size_t i) { return mtk_section_prefix(i) + "_tree"; }
 
 // What the header of a section says, as the manifest has it. A field of an older header that says nothing (0xFFFFFFFF) is left out.
 void save_mtk_header(Manifest& m, const std::string& p, const mtkimg::Header& h) {
@@ -3797,6 +3819,8 @@ void unpack_mtk_image(const Bytes& data, const fs::path& dir) {
     struct SectionWork {
         std::string file;                       // the file of the data, or the folder of the pictures
         std::optional<mtkimg::Logo> logo;
+        bool tree = false;                      // it begins like a device tree, or a table of them
+        bool tree_saved = false;                // and it was made folders of sources
         Bytes bytes;                            // the data of the section
         DecodedComponent decoded;               // an ordinary section
         MtkLogo pictures;                       // a table of pictures
@@ -3810,15 +3834,17 @@ void unpack_mtk_image(const Bytes& data, const fs::path& dir) {
         w.file = mtk_file_name(i, count, s.header.name_text());
         w.bytes.assign(data.begin() + static_cast<std::ptrdiff_t>(s.data_at), data.begin() + static_cast<std::ptrdiff_t>(s.data_at + s.data_size));
         w.logo = mtkimg::parse_logo(w.bytes);
-        total += w.bytes.size();
+        w.tree = !w.logo && starts_like_trees(w.bytes);
+        if (!w.tree) total += w.bytes.size();  // (the trees have a bar of their own)
     }
     fs::create_directories(dir / ".abr_raw");
+
     progress::enter("decode", total);
 
     // The ordinary sections: decoded, written, on several threads (the biggest first).
     std::vector<size_t> plain_sections;
     for (size_t i = 0; i < count; ++i)
-        if (!work[i].logo && !work[i].bytes.empty()) plain_sections.push_back(i);
+        if (!work[i].logo && !work[i].tree && !work[i].bytes.empty()) plain_sections.push_back(i);
     std::stable_sort(plain_sections.begin(), plain_sections.end(), [&](size_t a, size_t b) { return work[a].bytes.size() > work[b].bytes.size(); });
     par::for_each(plain_sections.size(), [&](size_t k) {
         SectionWork& w = work[plain_sections[k]];
@@ -3889,6 +3915,18 @@ void unpack_mtk_image(const Bytes& data, const fs::path& dir) {
                 }
                 ++pictures;
             }
+        } else if (w.tree) {
+            // A device tree, or a table of them: sources, which pack compiles again. A section that abr cannot write again byte for byte stays the
+            // file it was.
+            std::string why;
+            w.tree_saved = try_save_tree_section(m, dir, mtk_tree_prefix(i), w.file, w.bytes, why);
+            if (!w.tree_saved) {
+                if (!why.empty()) note("section " + std::to_string(i) + " (" + shown(s.header.name_text()) + ") is kept as the file " + w.file + ": " + why);
+                w.decoded = decode_component(w.bytes, w.file, /*strip_mtk=*/false);
+                write_file(dir / w.file, w.decoded.plain);
+                write_file(dir / ".abr_raw" / (w.file + ".raw"), w.bytes);
+                record_component(m, p, w.file, w.decoded);
+            }
         } else if (w.decoded.present) {
             record_component(m, p, w.file, w.decoded);
         }
@@ -3903,6 +3941,19 @@ void unpack_mtk_image(const Bytes& data, const fs::path& dir) {
         const SectionWork& w = work[i];
         std::string what;
         if (w.logo) what = "table of " + std::to_string(w.pictures.pictures.size()) + " pictures, " + std::string(mtkimg::format_name(w.pictures.format)) + " -> " + w.file + "/";
+        else if (w.tree_saved) {
+            const std::string tp = mtk_tree_prefix(i);
+            const bool table = m.has(tp + "_format");
+            const uint32_t trees = m.get_count(tp + (table ? "_entry_count" : "_count"), 0);
+            size_t sources = 0, blobs = 0;  // (a tree abr cannot read stays a .dtb file, which is not a source)
+            for (uint32_t j = 0; j < trees; ++j) {
+                const std::string key = tp + (table ? "_entry" : "") + std::to_string(j) + "_file";
+                if (!m.has(key)) continue;
+                (m.get(key).ends_with(".dts") ? sources : blobs) += 1;
+            }
+            what = std::string(table ? "table of device trees (dtbo), " : "") + std::to_string(sources) + (sources == 1 ? " device tree" : " device trees") + " as sources" +
+                   (blobs ? ", " + std::to_string(blobs) + (blobs == 1 ? " as a .dtb file" : " as .dtb files") : std::string()) + " -> " + w.file + "/";
+        }
         else if (w.decoded.present) what = (w.decoded.codec == Codec::NONE ? std::string("plain") : std::string(codec_name(w.decoded.codec)) + " stream taken off") + " -> " + w.file;
         else what = "no data";
         std::cout << "  [" << i << "] " << shown(spans[i].header.name_text()) << ": " << spans[i].data_size << " bytes at 0x" << std::hex << spans[i].data_at << std::dec
@@ -3920,7 +3971,8 @@ void unpack_mtk_image(const Bytes& data, const fs::path& dir) {
            "abr mtk_image manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`\n"
            "# NOTE: a section's file holds its data with the compression taken off (section<i>_compression, _level say what it was; pack makes the\n"
            "# stream again). A table of pictures (the logo) is a folder of PNG files; section<i>_logo_format is how their pixels are stored, and the\n"
-           "# size of a picture is what abr guessed from its pixel count -- the PNG is as many pixels as the bootloader draws, keep its size.");
+           "# size of a picture is what abr guessed from its pixel count -- the PNG is as many pixels as the bootloader draws, keep its size.\n"
+           "# A device tree (lk_main_dtb, spmc_dtb) or a table of them (lk_dtbo) is a folder of sources, <NN>_<name>/entry<N>.dts, which pack compiles again.");
 }
 
 // ---- pack
@@ -3990,7 +4042,7 @@ Bytes repack_mtk_image(const Manifest& m, const fs::path& dir, const RepackOptio
         uintmax_t size;
     };
     std::vector<Job> jobs;
-    std::vector<bool> is_logo(count, false);
+    std::vector<bool> is_logo(count, false), is_tree(count, false);
     std::vector<mtkimg::PixelFormat> formats(count, mtkimg::PixelFormat::BGRA8888);
     std::vector<size_t> pictures(count, 0);
     for (size_t i = 0; i < count; ++i) {
@@ -4012,6 +4064,11 @@ Bytes repack_mtk_image(const Manifest& m, const fs::path& dir, const RepackOptio
             pictures[i] = m.get_count(p + "_logo_count", 0);
             if (pictures[i] == 0 || pictures[i] > 4096) throw FormatError("manifest.txt: " + shown(p + "_logo_count") + " is the number of the pictures of the table, 1 to 4096");
             for (size_t k = 0; k < pictures[i]; ++k) jobs.push_back({i, static_cast<long>(k), size_of(mtk_picture_prefix(i, k) + "_file")});
+        } else if (m.has(mtk_tree_prefix(i) + "_count") || m.has(mtk_tree_prefix(i) + "_format")) {
+            if (m.has(p + "_file"))
+                throw FormatError("manifest.txt has " + p + "_file and " + (m.has(mtk_tree_prefix(i) + "_format") ? mtk_tree_prefix(i) + "_format" : mtk_tree_prefix(i) + "_count") +
+                                  ": section " + std::to_string(i) + " is either a file or made of the device trees of the manifest. Take out the one that is not meant");
+            is_tree[i] = true;  // (the trees are compiled below, one section after the other: each compiles its own on several threads)
         } else {
             jobs.push_back({i, -1, size_of(p + "_file")});
         }
@@ -4026,6 +4083,9 @@ Bytes repack_mtk_image(const Manifest& m, const fs::path& dir, const RepackOptio
         if (job.picture < 0) data[job.section] = load_component(m, dir, mtk_section_prefix(job.section), opt);
         else streams[job.section][static_cast<size_t>(job.picture)] = load_mtk_picture(m, dir, mtk_picture_prefix(job.section, static_cast<size_t>(job.picture)), formats[job.section], opt);
     });
+
+    for (size_t i = 0; i < count; ++i)
+        if (is_tree[i]) data[i] = load_tree_section(m, dir, mtk_tree_prefix(i));
 
     mtkimg::Chain chain;
     uint64_t at = 0;
@@ -4074,6 +4134,21 @@ void print_mtk_image_info(const Bytes& data) {
             std::cout << "      table of " << pictures.pictures.size() << " pictures, pixel format " << mtkimg::format_name(pictures.format) << " (guessed from the sizes)\n";
             for (size_t k = 0; k < pictures.pictures.size(); ++k)
                 std::cout << "        picture " << k << ": " << pictures.pictures[k].stored.size() << " bytes, " << mtk_picture_text(pictures.pictures[k], pictures.format) << "\n";
+        } else if (starts_like_trees(bytes)) {
+            std::string text, then = " (unpack makes sources of them)";
+            try {
+                if (bytes[0] == 0xd7) {
+                    const DtboImage table = DtboImage::parse(bytes);
+                    text = "a table of device trees (dtbo), " + std::to_string(table.entries.size()) + (table.entries.size() == 1 ? " entry" : " entries");
+                } else {
+                    const FdtBlobs split = split_fdt_blobs(bytes);
+                    text = std::to_string(split.blobs.size()) + (split.blobs.size() == 1 ? " device tree" : " device trees");
+                }
+            } catch (const FormatError& e) {
+                text = std::string("begins like a device tree, but is none (") + e.what() + ")";
+                then = "; unpack keeps it as a file";
+            }
+            std::cout << "      data: not compressed, " << text << then << "\n";
         } else {
             const Codec codec = detect_codec(bytes);
             std::cout << "      data: " << (codec == Codec::NONE ? std::string("not compressed") : std::string(codec_name(codec)));
@@ -5683,7 +5758,17 @@ std::optional<layout::Layout> describe_layout(Fmt f, const Bytes& whole) {
 // was in (and at what level, where that is known). A manifest that cannot be read leaves the layout as it is.
 void annotate_layout(layout::Layout& l, const Manifest& m, const fs::path& dir) {
     for (layout::Region& r : l.regions) {
-        if (r.key.empty() || !m.has(r.key + "_file")) continue;
+        if (r.key.empty()) continue;
+        if (!m.has(r.key + "_file")) {
+            // A device tree (or a table of them) of a container is no file, it is a folder of sources: the one the first of them is in.
+            try {
+                const std::string t = r.key + "_tree";
+                const std::string first = t + (m.has(t + "_format") ? "_entry0_file" : "0_file");
+                if (m.has(first)) r.file = fs::path(m.get(first)).parent_path().generic_string() + "/";
+            } catch (const std::exception&) {
+            }
+            continue;
+        }
         try {
             const std::string codec = m.get(r.key + "_compression", "none");
             r.file = m.get(r.key + "_file");

@@ -55,7 +55,7 @@ struct Property {
     // not clear it leaves what was there (mkimage does behind the `hashed-nodes` of a signature), and the blob is only that blob with
     // them. Empty means zeros, which is what dtc writes. It counts only when it is as long as the padding of `value` is
     // (padding_size()): another length means the value is not the one it was behind, and the padding is zeros.
-    Bytes pad;
+    Bytes pad = {};
 };
 
 struct Node {

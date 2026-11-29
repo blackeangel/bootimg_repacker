@@ -989,7 +989,8 @@ namespace {
 std::string stream_text(const Region& r) {
     std::string s;
     if (!r.file.empty()) {
-        s = r.codec.empty() ? "file " + r.file : r.codec + " -> " + r.file;
+        // (A name that ends with a slash is a folder: the sources of the device trees a part is made of.)
+        s = r.codec.empty() ? (r.file.back() == '/' ? "folder " : "file ") + r.file : r.codec + " -> " + r.file;
         if (!r.codec.empty()) {
             s += " (" + std::to_string(r.unpacked) + " bytes";
             if (r.level >= 0) s += ", level " + std::to_string(r.level);

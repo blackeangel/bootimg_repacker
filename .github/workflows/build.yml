@@ -22,6 +22,10 @@ env:
 
 # abr is C++26: GCC >= 14 and Clang >= 17 have the mode, the Ubuntu 24.04 default
 # GCC 13 does not (see CMakeLists.txt), so every job names its compiler.
+#
+# Clang is the reference compiler (it is the stricter one): the code compiles with `-Wall -Wextra -Wpedantic` without a warning, and the
+# two jobs of linux-x86_64 -- g++-14 and clang-20 -- build with -DABR_WERROR=ON, which makes a warning an error. The other jobs
+# (sanitizers, cross builds) use headers and optimisation levels whose warnings are not the code's.
 jobs:
   linux-x86_64:
     name: linux-x86_64 (${{ matrix.cxx }})
@@ -64,6 +68,7 @@ jobs:
           -DCMAKE_C_COMPILER=${{ matrix.cc }}
           -DCMAKE_CXX_COMPILER=${{ matrix.cxx }}
           -DABR_STATIC_BINARY=ON
+          -DABR_WERROR=ON
 
       - name: Build
         run: cmake --build build -j 2>&1 | tee build.log

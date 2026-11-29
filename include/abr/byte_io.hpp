@@ -96,7 +96,7 @@ public:
     Utf8Console& operator=(const Utf8Console&) = delete;
 
 private:
-    unsigned saved_ = 0;  // the code page to put back; 0: nothing was changed
+    [[maybe_unused]] unsigned saved_ = 0;  // the code page to put back; 0: nothing was changed (Windows only: elsewhere nothing is changed)
 };
 
 // Windows only: gives a file the System attribute, which is how Cygwin and MSYS2 mark the files that

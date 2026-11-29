@@ -6,7 +6,11 @@
                                       md1img.img (a modem: three sections, one gzip), logo.bin (a table of three zlib pictures, 32-bit), logo565.bin (16-bit
                                       pictures, one of a size nobody knows, one that is no zlib stream, one cut short), logoalpha.bin (constant and
                                       changing alpha), legacy.img (headers without the extension, a name with a path in it, two sections of one name,
-                                      padding that is not uniform), align512.img (alignment 512)
+                                      padding that is not uniform), align512.img (alignment 512); and, when `dtc` is installed, trees.img (the sections that
+                                      hold device trees: one tree, a dtbo table of two, a tree with zeros behind it, two trees one behind the other, a
+                                      tree with bytes behind it, a tree whose header lies, a tree that dtc made with free space in it, a table of
+                                      Android's dtbo format that carries a tree abr cannot read) and trees_odd.img (names that are not the ones of lk
+                                      and tee: the content, not the name, says that a section is a device tree)
   mk_mtk.py boot DIR MKBOOTIMG        ordinary AOSP boot images (header version 0, made by the AOSP mkbootimg.py) whose kernel and ramdisk have the 512-byte
                                       MediaTek header in front: boot_plain.img (the plain header: magic, size, name, 0xFF), boot_odd.img (headers that are
                                       not: an address, bytes behind the name, a size that is not the size of the payload), boot_cut.img (kernel and ramdisk
@@ -18,6 +22,7 @@ The layout is that of the partition header of MediaTek's boot loader (part_hdr_t
 import gzip
 import os
 import random
+import shutil
 import struct
 import subprocess
 import sys
@@ -114,6 +119,64 @@ def containers(out):
     put("legacy.img", img)
 
     put("align512.img", chain([("tee1", b"T" * 700, dict(maddr=0x1000)), ("tee2", b"U" * 33, dict())], align=512))
+
+    if shutil.which("dtc"):
+        trees(out)
+    else:
+        print("note: dtc is not installed, the images with device trees (trees.img) are not made")
+
+
+def dtc_blob(model, body="", pad=0):
+    """What `dtc` makes of a small source: the blob of a flattened device tree (`pad` bytes of free space behind it, dtc's -p)."""
+    src = '/dts-v1/;\n/ {\n\tmodel = "%s";\n\tcompatible = "abr,%s";\n\t#address-cells = <1>;\n\t#size-cells = <1>;\n%s};\n' % (model, model, body)
+    cmd = ["dtc", "-q", "-I", "dts", "-O", "dtb", "-o", "-"] + (["-p", str(pad)] if pad else [])
+    r = subprocess.run(cmd, input=src.encode(), capture_output=True)
+    if r.returncode != 0:
+        raise SystemExit("dtc cannot compile the source of %s: %s" % (model, r.stderr.decode(errors="replace")))
+    return r.stdout
+
+
+def dtbo_table(entries, version=0, page_size=2048):
+    """The table of Android's dtbo format (all numbers big endian): a 32-byte header, 32 bytes for each entry, then the trees one behind the other.
+    entries: (blob, id, rev, custom (four numbers))."""
+    first = 32 + 32 * len(entries)
+    table, trees = b"", b""
+    for blob, ident, rev, custom in entries:
+        table += struct.pack(">IIII4I", len(blob), first + len(trees), ident, rev, *custom)
+        trees += blob
+    return struct.pack(">IIIIIIII", 0xD7B7AB1E, first + len(trees), 32, 32, len(entries), 32, page_size, version) + table + trees
+
+
+def trees(out):
+    """The sections that hold device trees, the way lk and tee have them: a tree, a table of trees, a tree and zeros behind it, ..."""
+    os.makedirs(out, exist_ok=True)
+    rnd = random.Random(23)
+    cert = bytes(rnd.randrange(256) for _ in range(300))
+    node = lambda name, n: "\t%s {\n\t\tcompatible = \"abr,%s\";\n\t\treg = <%d 16>;\n\t\tstatus = \"okay\";\n\t};\n" % (name, name, n)
+
+    main = dtc_blob("mt-main", node("uart@11000000", 0x11000000) + node("i2c@11001000", 0x11001000) +
+                    '\tchosen {\n\t\tbootargs = "console=ttyS0,921600 androidboot.hardware=mt";\n\t};\n')
+    overlay_a = dtc_blob("overlay-a", '\tfragment@0 {\n\t\ttarget = <0xffffffff>;\n\t\t__overlay__ {\n\t\t\tbootargs_ext = "nr_uarts=4";\n\t\t};\n\t};\n')
+    overlay_b = dtc_blob("overlay-b", '\tfragment@0 {\n\t\ttarget = <0xffffffff>;\n\t\t__overlay__ {\n\t\t\tstatus = "disabled";\n\t\t};\n\t};\n')
+    table = dtbo_table([(overlay_a, 0x10, 1, (0, 0, 0, 0)), (overlay_b, 0x11, 2, (7, 0, 0, 0xFFFFFFFF))])
+    spmc = dtc_blob("mt-spmc", node("device-regions", 0x0c400000))
+    pair_a, pair_b = dtc_blob("mt-pair-a", node("a", 1)), dtc_blob("mt-pair-b", node("b", 2) + node("c", 3))
+    tail_tree = dtc_blob("mt-tail", node("t", 5))
+    padded = dtc_blob("mt-padded", node("p", 6), pad=64)
+    broken = bytearray(dtc_blob("mt-broken", node("x", 7)))
+    struct.pack_into(">I", broken, 4, len(broken) + 4096)  # totalsize: more than there is
+    # an overlay table whose tree is not one: the table is made of what it says, the bytes of the entry stay what they were
+    junk_table = dtbo_table([(overlay_a, 1, 1, (0, 0, 0, 0)), (b"\xd0\x0d\xfe\xed" + b"\x00" * 40, 2, 2, (0, 0, 0, 0))])
+
+    def put(name, sections):
+        with open(os.path.join(out, name), "wb") as f:
+            f.write(chain(sections) + b"\xff" * 13)
+
+    put("trees.img", [("lk_main_dtb", main, dict()), ("cert1", cert, dict(maddr=0x12345678, typ=0x2000000)), ("lk_dtbo", table, dict()),
+                      ("spmc_dtb", spmc + b"\0" * 100, dict()), ("pair_dtb", pair_a + pair_b, dict()), ("tail_dtb", tail_tree + b"TAIL-NOT-ZEROS", dict()),
+                      ("padded_dtb", padded, dict()), ("broken_dtb", bytes(broken), dict()), ("junk_dtbo", junk_table, dict()), ("last", b"end of the image", dict())])
+    # the name says nothing: a tree is what its first bytes say it is
+    put("trees_odd.img", [("md1_whatever", main, dict()), ("whatever_dtbo", table, dict()), ("lk", b"\xd0\x0d\xfe" + b"not a tree", dict())])
 
 
 def parse(d):

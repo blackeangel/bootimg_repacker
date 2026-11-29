@@ -382,7 +382,8 @@ void test_kallsyms_matrix() {
                             s.align = align;
                             // 513 symbols and more: with 2 markers of 8 bytes the 4-byte reading of the same bytes is the same table (the symbols are
                             // the same, the markers begin 4 bytes later), which is no matter, and no reason to give up the check of the places
-                            check_table(s, 600 + (seed % 5), ++seed);
+                            const size_t symbols = 600 + (seed % 5);  // (not in the call: the arguments of a call are not evaluated in an order that is fixed)
+                            check_table(s, symbols, ++seed);
                             ++cases;
                         }
     EXPECT(cases == 176);
