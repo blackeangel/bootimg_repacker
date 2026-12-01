@@ -2544,6 +2544,38 @@ binaries glued to it, the initramfs built into it, the cryptographic keys, the t
   data symbols are all absolute (3.14 to 3.18): the relative layout with data symbols is judged by the synthetic tables only (176 in the unit group,
   12 in the live driver).
 
+## `kernel_info/binaries`: archives, and a stream is named by what it holds (done, 1 Dec 2026)
+
+Point 2 of the request of 25/26 Nov: an image unpacked to `binaries/01_data_1981000_from_xz.bin`, which a hex editor showed to be a tar archive --
+the check for archives, the extension that the signature says, or the archive unpacked.
+
+* **Names by signature** (`include/abr/filetype.hpp` + `src/filetype.cpp`): a table of signatures, each taken only where it is proved -- a tar by the
+  checksum of its header (the old V7 format too), a zip by its end record and the directory that it names, an `ar` library by its magic and a first
+  member that holds together, a cpio by its header, the file systems by their superblocks, ELF/PE/DEX, pictures, scripts, `7z`/`rar`/`cab`, a text by
+  every byte being well-formed UTF-8 with no control character but the white space. What a stream holds is looked at again, and a stream in a stream
+  is decompressed too (the one in the kernel and three inside it; an inner stream has to be whole or followed by zeros alone):
+  `NN_<kind>_<offset>[_from_<inner>...][_from_<codec>].<extension>` -- `01_tar_1981000_from_xz.tar`; what is not known stays `.bin`.
+* **Archives as folders** (`include/abr/archive.hpp` + `src/archive.cpp`, `include/abr/utf8.hpp`): tar (V7, ustar, GNU, pax: long names and links,
+  base-256 numbers), zip (zip64; stored, deflate, bzip2, LZMA, zstd; the CRC-32 is checked, an encrypted member is left out), `ar` (GNU and BSD names)
+  and cpio (newc, crc, odc) are read into one tree that the writer of `ramdisk/` makes a folder of (`binaries/NN_..._from_xz/` and `.meta`, the owner,
+  mode and time of every entry). Limits: 100,000 members, 256 MiB of data, 4,096 bytes of a name, 64 MiB of names; what a folder cannot hold is a
+  note under the file in `summary.txt` (a name through `..`, a hard link that is a copy, an encrypted member ...). Archives that lie in the kernel as
+  they are, not in a stream, are found too (a tar by `ustar` at byte 257 or by the checksum of an old header, a zip by its end record, zip64 as well,
+  an `ar` library by `!<arch>`), and what is inside an archive that is found is not reported a second time as a file of its own.
+* **Verified by**: the unit group `archive` (5228 checks: writers of tar, zip, `ar` and cpio that share no code with the readers, every kind of
+  damage, the limits, a deterministic mutation fuzz, the table of signatures) and the group `kinfo` (6565 checks; the new part: archives in streams of
+  every depth and as they lie); `kinfo_live.py` (2502 checks in 14 sections; the new one makes tar, zip, `ar` and cpio archives with `tar`, `zip`,
+  `7z`, `ar` and `cpio`, puts them into kernels as they are and in streams of six codecs, one inside another, and judges the files, the names, the
+  folders, the `.meta` and the lines of `summary.txt`; with the real images `tar -tf`, `7z l` and `ar t` list what `abr` took out of the kernels, and
+  no `.bin` may be an archive to Python's `tarfile` or `zipfile`); the sabotage check (90 places now, 33 of them new: a changed byte in an archive,
+  in a file of its folder, in a `.meta` or in a line of `summary.txt` is noticed in all 33); built and run with clang 20, with g++ 14 (the same counts)
+  and with ASan + UBSan (clean).
+* **Found on the way**: a zip64 and an old-format tar that lay in a kernel as they are were not found (the finder has them now); the hard link note
+  had a wrong plural; the test fixtures drew their random numbers in an order that the standard leaves open (clang and g++ disagreed on the count of
+  checks, one draw per statement now, the counts are the same); the live driver did not read the notes under an archive (it does now).
+* **Not done**: `7z`, `rar` and `cab` are named but not unpacked; a stream that holds a file system is `.ext4`, `.squashfs`, ... and is not
+  unpacked either (they are out of scope for `abr`).
+
 ## Next steps (in order)
 
 1. The user's requests of 17 Nov 2026, in this order (one commit per step; narrow checks while they are built, then the one full run):

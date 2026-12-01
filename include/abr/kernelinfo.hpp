@@ -15,7 +15,8 @@
 //       payload.bin       the kernel inside a zImage or a bzImage (they hold it compressed, for a stub to unpack at boot)
 //       initramfs.cpio    the initramfs linked into the kernel (decompressed), and initramfs/ + initramfs.meta: the same as a folder
 //       certs/            the certificates and keys the kernel holds: NN-name.der (or .pem), with NN-name.txt that says what they are
-//       binaries/         what else lies inside: device trees (.dtb and .dts), ELF files, compressed streams (decompressed)
+//       binaries/         what else lies inside: device trees (.dtb and .dts), ELF files, compressed streams (decompressed), archives (tar, zip, ar,
+//                         cpio: the file, and a folder with a .meta of it, as the initramfs has); each with the extension that its signature says
 //
 // The folder is information only. `pack` never reads it: what goes back into the image is the `kernel` file (and `kernel_dtb/`), as
 // before, and a folder that is edited, deleted or left behind changes nothing. A kernel is not rebuilt from its symbols.
@@ -32,8 +33,12 @@
 //     compressed stream that holds one;
 //   * the certificates: a DER SEQUENCE that has the structure of X.509 (a tbsCertificate of version, serial, algorithm, issuer, validity,
 //     subject, key; the algorithm again; the signature) -- and PEM blocks in the text;
-//   * the embedded files: an ELF header whose tables fit inside the image, a device tree whose header holds together (kernel.hpp), and a
-//     stream of any of the codecs (gzip, xz, bzip2, zstd, lz4, lzop) that really decompresses, to its end, with the checksum it has.
+//   * the embedded files: an ELF header whose tables fit inside the image, a device tree whose header holds together (kernel.hpp), a
+//     stream of any of the codecs (gzip, xz, bzip2, zstd, lz4, lzop) that really decompresses, to its end, with the checksum it has, and an
+//     archive that lies there as it is (a tar whose header checksum is right, a zip whose end record names a directory that is there, an ar
+//     whose first member header holds together). What a stream decompresses to is told by its signature (filetype.hpp): the file gets the
+//     extension of what it is (a tar is `.tar`, not `.bin`), a stream inside the stream is decompressed too, and an archive that abr reads
+//     (tar, zip, ar, cpio: archive.hpp) is written as a folder as well.
 // Nothing is taken on its magic alone, and nothing here guesses: what is not proved is not reported. Never throws, whatever the bytes are.
 #pragma once
 
@@ -118,15 +123,19 @@ struct Certificate {
     std::string describe() const;  // all of it as text
 };
 
-// A file inside the kernel: a device tree, an ELF, a stream (what is written is what it holds, decompressed).
+// A file inside the kernel: a device tree, an ELF, an archive, a stream (what is written is what it holds, decompressed).
 struct Embedded {
-    std::string kind;       // "dtb", "elf", "gzip" ... (what the data is, or the codec of the stream: see `holds`)
+    std::string kind;       // what the data is, by its signature (filetype.hpp): "dtb", "elf", "tar", "zip", "ext4", "text", "data" ...; it is in the name of the file
+    std::string extension;  // of the file it is written to: "dtb", "elf", "tar", "bin" ... (empty: told from `kind`, as it was before there were more of them)
     std::string what;       // a line for a person: "ELF 64-bit little endian shared object, AArch64, the vDSO"
     size_t offset = 0;
     size_t stored = 0;      // the bytes it takes in the image
     Codec codec = Codec::NONE;  // a stream: how it was compressed (`data` is what came out)
+    std::vector<Codec> inner;   // streams that were inside that one, one in the other, the outermost first (`data` is what came out of the last)
     Bytes data;
     std::string text;       // a device tree's source; empty for the others
+    bool archive = false;   // `data` is a tar, zip, ar or cpio archive that abr reads: write() makes a folder of it as well (kernel_info/binaries/NAME/ and NAME.meta)
+    std::vector<std::string> notes;  // what the folder of an archive does not have, and why (a name that goes up through '..', a member that is encrypted ...)
 };
 
 // What lies behind the end that the header of the image names (arm64 `image_size`, zImage `end`).
@@ -167,7 +176,9 @@ std::string one_line(const Report& report);
 std::string readme();
 
 // Writes the report into `dir` (created; what is in it is not removed: the caller removes the folder of an earlier unpack). The files
-// are those listed at the top. Returns the names of the files written, relative to `dir`, in the order they were written.
+// are those listed at the top. Returns the names of the files written, relative to `dir` (a folder with a trailing '/'), in the order in which
+// the list is meant to be read: README.txt, summary.txt, then the rest. summary.txt is the one file that is not written in that place but last,
+// because it says what became of the folders of the archives of binaries/ (a folder that could not be made, and why), which is known only then.
 std::vector<std::string> write(const Report& report, const std::filesystem::path& dir);
 
 // Is `dir` a folder that abr wrote (its README begins with the line that readme() starts with)? A folder with that name that is not is

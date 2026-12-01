@@ -950,19 +950,50 @@ What is in it:
 | `payload.bin` | for a `zImage` or a `bzImage`: the kernel that its compressed stream holds (and the offsets of every other part of the information are those of `payload.bin`, which `summary.txt` says in its second line) |
 | `initramfs.cpio`, `initramfs/`, `initramfs.meta` | an archive that is built into the kernel (`CONFIG_INITRAMFS_SOURCE`), plain or compressed; the folder and the metadata are made the way `ramdisk/` and `ramdisk.meta` are; a second archive is `initramfs2.*`, and so on |
 | `certs/` | the X.509 certificates (`NN-<name>.der`, or `.pem` where the kernel has the text) and the PEM keys, each with a `NN-<name>.txt` that says where it is in the kernel and its subject, issuer, serial, validity, signature, key and sha256 fingerprint (the ones that a kernel checks signed modules and firmware with) |
-| `binaries/` | what is linked into the kernel: ELF files (the vDSO, firmware), device trees with their `.dts` sources, compressed streams that hold a tree, an ELF file or text -- `NN_<kind>_<offset in hex>[_from_<codec>]` |
+| `binaries/` | what else lies inside the kernel: ELF files (the vDSO, firmware), device trees with their `.dts` sources, compressed streams (decompressed: what a stream holds is looked at again), and archives -- tar, zip, ar, cpio -- as the file and as a folder with a `.meta`. A file is `NN_<kind>_<offset in hex>[_from_<codec>...].<extension>`, and the extension is the one that its content says (see below) |
 | `README.txt` | what the folder is |
 
 The offsets in `summary.txt` and in the names of the files of `binaries/` and `certs/` are offsets in the file `kernel` (in `payload.bin` for a
 `zImage` or `bzImage`), so that `dd` or a hex editor finds a piece where the text says. `--no-kernel-info` is for the one who does not want the folder;
 the threads look through the kernel in parallel and the result never depends on how many there are.
 
+**Files inside the kernel, and what they are called.** A piece is found by what it is made of -- an ELF header whose tables fit inside the kernel, a
+device tree whose header holds together, a stream of a codec that decompresses to its end with the checksum it carries, an archive that its own
+structure proves -- and is then named by what it **holds**, not by the way it was found. A stream is decompressed and the bytes that come out are looked
+at again: `01_tar_1981000_from_xz.tar` is an xz stream at `0x1981000` that holds a tar archive (it was `01_data_1981000_from_xz.bin` before; `.bin` is
+now for what is not known). A stream that holds a stream is decompressed too -- the one in the kernel and three more inside it; what is under the
+fourth stays a stream (`.gz`, `.lz4`, ..., and `summary.txt` says so) -- and the names of the codecs go from the file outward:
+`02_tar_1a2000_from_zstd_from_bzip2_from_gzip_from_xz.tar` is a tar that a zstd stream holds, in a bzip2 stream, in a gzip stream, in the xz stream that
+lies in the kernel at `0x1a2000`. A stream counts as an inner one only when it is the whole of the bytes or is followed by zeros alone (the padding of a
+field): a stream with something else behind it stays what it is.
+
+What the bytes are is told by their signature, and **a signature is taken only where it is proved**: a tar by a header block whose checksum is right
+(the old V7 format, which has no `ustar` in it, too), a zip by an end record whose directory is where it says (zip64 too), an `ar` library by its magic
+and a first member that holds together, a cpio by its header, a file system by its superblock at the place where it keeps it (`ext2`, `ext3`, `ext4`,
+`erofs`, `squashfs`, `f2fs`, `xfs`, `btrfs`, `cramfs`, `ubifs`, ...), an ELF, PE or DEX file, a picture, a script, a `7z`, `rar` or `cab` archive by
+what their headers hold, a text by every one of its bytes being well-formed UTF-8 with no control character but the white space. "PK" and "ustar" are
+in a kernel as the strings of the code that reads them, and that is no archive: what is not proved is `data`, with the extension `.bin`. Nothing is guessed.
+
+An archive that `abr` **reads** -- a **tar** (the old format, ustar, GNU and pax: long names and links, extended records, sizes in base 256), a
+**zip** (also zip64; stored, deflate, bzip2, LZMA and zstd members), an **ar** library (GNU and BSD long names) or a **cpio** archive (`newc`, `crc`, `odc`)
+-- is also written as a **folder**. `binaries/NN_..._from_xz.tar` has `binaries/NN_..._from_xz/` and `binaries/NN_..._from_xz.meta` beside it, made as `ramdisk/` and
+`ramdisk.meta` are (the owner, the mode and the time of every entry, in the order of the archive), and `summary.txt` says where they are under the line of
+the file (`as a folder: ...`). The file is what came out of the kernel, byte for byte. What a folder cannot hold is not made to: a name that goes up through `..` is not written, an
+absolute name is made relative, a hard link of a tar is a copy of the file it links to, and a member that is encrypted, of a method that nobody here reads,
+or whose checksum (the CRC-32 of a zip) is not the one of its data is left out. Each of these is a line under the file in `summary.txt`; nothing is repaired and nothing is
+guessed. What is more than the limits is read up to there, and the summary says so: 100,000 members, 256 MiB of data, 4,096 bytes of a path and 64 MiB of paths in all. An archive that
+is linked into the kernel as it is, not in a stream, is found too -- a tar by `ustar` at byte 257 of its header or, for the old format, by the usual form of the checksum, a zip by its end record,
+an `ar` library by `!<arch>` -- and is cut from its start to its end, never to what lies behind it; what lies inside an archive is not reported a second time as a file of its own.
+
 The tests: the unit group `kinfo` (`abr_unit_tests kinfo`: a writer of kallsyms tables in every layout and a matrix of 176 of them -- 3.x to 6.x,
 absolute and relative, per-CPU, 4 and 8 bytes, both byte orders, every alignment --, tables that are damaged in one place and must not be found,
-headers of every kind, DER certificates made by hand with every field that `describe` reads, cpio archives, ELF files and trees, what the writer puts
-in the folder, thread counts, cuts and flips that must never throw, and noise that must give nothing) and the live driver `kinfo_live.py`, which
-builds kernels from what `cpio`, `openssl`, `dtc` and `gcc` make and judges the folders with the same programs, and with `zlib` (see *How it is
-verified*).
+headers of every kind, DER certificates made by hand with every field that `describe` reads, cpio archives, ELF files and trees, archives inside streams
+of every depth and as they lie, what the writer puts in the folder, thread counts, cuts and flips that must never throw, and noise that must give
+nothing), the unit group `archive` (`abr_unit_tests archive`: writers of tar -- the old format, ustar, GNU and pax, with every kind of name, size and
+special entry --, of zip -- every method, zip64, comments, a stub in front --, of ar and of cpio archives, which share no code with the readers; the
+limits; every kind of damage, and mutated archives that must be read or refused with the reason and nothing else; the table of signatures that says what
+a file is) and the live driver `kinfo_live.py`, which builds kernels from what `cpio`, `openssl`, `dtc`, `gcc`, `tar`, `zip`, `ar` and the compressors make and
+judges the folders with the same programs, and with `zlib` (see *How it is verified*).
 
 ### Threads, console and progress
 
@@ -1530,10 +1561,17 @@ read what `abr` wrote with readers of their own. `livelib.py` is their harness: 
   `readelf` reads each ELF file; the config, the symbols and the offsets are what the driver wrote. It checks that `pack` gives the same image
   with `kernel_info/` there, gone, edited, replaced by a file or by a FIFO, that unpacking again replaces what `abr` wrote and only that, that
   `--no-kernel-info` writes nothing, that a foreign folder is left alone, that the second kernel is `kernel_info_2/`, that 1, 2 and 8 threads write the
-  same folder, and that bytes changed inside every piece of the kernel and a kernel that is cut short never make an unpack fail. With the real images
-  (`ABR_REAL_IMAGES`) the kernels judge themselves: the address of `linux_proc_banner` in the symbol table minus the offset at which `abr` found the
-  banner is where `"%s version %s ("` has to be, `__initramfs_start` is where the initramfs is, `payload.bin` is what `zlib` makes of the stream, the
-  config is what `zlib` makes of the IKCONFIG stream, and `openssl`, `cpio`, `readelf` and `dtc` judge what is in the folders.
+  same folder, and that bytes changed inside every piece of the kernel and a kernel that is cut short never make an unpack fail. The archives have a
+  section of their own: a tar (the old format, ustar, GNU, pax), a zip (stored, deflate, bzip2, LZMA, zip64), an `ar` library and a cpio archive, which `tar`,
+  `zip`, `7z`, `ar` and `cpio` make of a folder that the driver made -- modes, owners and times of its own, a name of more than a hundred bytes, a UTF-8 name,
+  an empty file and an empty directory, links -- go into one kernel as they are, in streams of `xz`, `gzip`, `bzip2`, `zstd`, `lz4` and `lzop`, in a stream in a
+  stream, and a tar as `tar -J` compressed it. The name of each file has to be the one that its signature calls for (`NN_tar_<offset>_from_gzip_from_xz.tar`),
+  `summary.txt` has to say what it holds with the counts that the file system gives, the folder has to have the names, the bytes and the link targets that went in,
+  its `.meta` the modes, the owners and the times, and no file that is called `.bin` may be an archive to Python's `tarfile` and `zipfile` or to the magic of an `ar`
+  or a cpio archive. With the real images (`ABR_REAL_IMAGES`) the kernels judge themselves: the address of `linux_proc_banner` in the symbol table minus the
+  offset at which `abr` found the banner is where `"%s version %s ("` has to be, `__initramfs_start` is where the initramfs is, `payload.bin` is what `zlib`
+  makes of the stream, the config is what `zlib` makes of the IKCONFIG stream, and `openssl`, `cpio`, `readelf`, `dtc`, `tar`, `7z` and `ar` judge what is
+  in the folders (the folder of an archive never has a name that `tar -tf`, `7z l` or `ar t` does not list).
 - `png_oracle.py`: `abr`'s PNG reader and writer against Pillow and, where it is installed, ImageMagick -- every colour type and bit
   depth, interlaced files.
 - The FAT and GPT files of `run_tests.sh`, and the fuzzers below, which take every one of these images as a seed.
@@ -1541,11 +1579,13 @@ read what `abr` wrote with readers of their own. `livelib.py` is their harness: 
 A judge that never fails judges nothing, so `tests/tools/sabotage_check.sh <abr> <directory>` runs the seven drivers that run `abr` against the
 real one and against two copies of it that change a single byte: one in the image that `pack` writes, one in the biggest file that `unpack`
 writes (`tests/tools/abr_sabotage.py`). A driver has to pass the first and fail the other two; all seven do. The driver of `kernel_info/`
-(`kinfo_live.py`) is judged by a third copy that changes one byte of one place at a time -- 57 places: the config, the listing of the symbols, the
+(`kinfo_live.py`) is judged by a third copy that changes one byte of one place at a time -- 90 places: the config, the listing of the symbols, the
 bytes of each `initramfs*.cpio` and of the files in the folders of an initramfs, every certificate file and every field of the text beside it, every
-kind of file in `binaries/` with its source, `README.txt`, and each field of `summary.txt` -- and has to fail on every one of them; it does. (Its
-first runs found five places that it did not look at: the bytes of the archives `initramfs.cpio`, the `flags` line, the byte order of the table of
-symbols and the line about a tree in a gzip stream; it reads all of them now.) Pillow and `cryptography` are judges of the suite: where Python does
+kind of file in `binaries/` with its source, the archives of `binaries/` (a tar, a zip, an `ar` library and a cpio archive, plain and out of a stream or
+two; a file, a long name and a UTF-8 name in their folders; the mode, the owner and the time in their `.meta`), `README.txt`, and each field of
+`summary.txt`, the lines of the archives and what is said of a folder that does not have everything -- and has to fail on every one of them; it
+does. (Its first runs found places that it did not look at: the bytes of the archives `initramfs.cpio`, the `flags` line, the byte order of the
+table of symbols, the line about a tree in a gzip stream and the notes under an archive in `summary.txt`; it reads all of them now.) Pillow and `cryptography` are judges of the suite: where Python does
 not have them those checks are skipped with a note, and `ABR_REQUIRE_ORACLES` makes that a failure (the CI does) -- as it does for `openssl`,
 `readelf`, `mkimage` and `gcc`, which `kinfo_live.py` needs.
 

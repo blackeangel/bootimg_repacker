@@ -38,6 +38,7 @@
 #include "abr/kernelinfo.hpp"
 #include "abr/parallel.hpp"
 #include "abr/sha.hpp"
+#include "archive_writers.hpp"
 
 using namespace abr;
 namespace fs = std::filesystem;
@@ -269,9 +270,18 @@ std::vector<Sym> make_symbols(std::mt19937_64& rng, size_t n, const Spec& s) {
     static const char types[] = "TtDdRrBbWw";
     while (v.size() < n) {
         addr += 4 * (1 + rng() % 100);
-        std::string name = (rng() % 4 == 0 ? "__" : "") + word() + "_" + word();
+        // (one draw in a statement, in the order they are written: the order in which the operands of an expression are evaluated is not the same
+        // in every compiler, and the symbols of a table have to be the same in all of them)
+        const char* const prefix = rng() % 4 == 0 ? "__" : "";
+        const std::string first = word();
+        const std::string second = word();
+        std::string name = prefix + first + "_" + second;
         if (rng() % 2) name += "_" + word();
-        if (rng() % 5 == 0) name += "." + std::string(rng() % 2 ? "constprop." : "isra.") + std::to_string(rng() % 20);
+        if (rng() % 5 == 0) {
+            const char* const kind = rng() % 2 ? "constprop." : "isra.";
+            const unsigned number = static_cast<unsigned>(rng() % 20);
+            name += "." + std::string(kind) + std::to_string(number);
+        }
         if (rng() % 7 == 0) name += "_" + std::to_string(rng() % 100000);
         v.push_back({addr, types[rng() % (sizeof types - 1)], std::move(name)});
     }
@@ -1775,6 +1785,388 @@ void test_write_small() {
     }
 }
 
+// ------------------------------------------------------------------------------------------------------- archives inside a kernel --
+
+// A tar, as a kernel keeps one: files that a person recognizes, a directory, a link. 2 files (24 bytes), 2 directories (etc, bin), 1 link.
+Bytes sample_tar() {
+    return testing::tar_build({testing::dir_member("etc/"), testing::member("etc/hostname", '0', "abr\n"), testing::member("bin/tool", '0', "#!/bin/sh\necho tool\n", 0755),
+                               testing::symlink_member("etc/alias", "hostname")});
+}
+
+const char* const kSampleTarWhat = "a tar archive (POSIX ustar), 2 files, 2 directories, 1 link, 24 bytes of data";
+
+// An archive that was written as a folder: the folder has the files, the .meta is there.
+void expect_sample_folder(const fs::path& binaries, const std::string& base, const std::string& what) {
+    const fs::path folder = binaries / base;
+    EXPECT_MSG(fs::is_directory(folder), what + ": folder " + base);
+    EXPECT_MSG(fs::is_regular_file(binaries / (base + ".meta")), what + ": " + base + ".meta");
+    if (!fs::is_directory(folder)) return;
+    EXPECT_MSG(fs::is_directory(folder / "etc") && fs::is_directory(folder / "bin"), what);
+    EXPECT_MSG(slurp(folder / "etc" / "hostname") == "abr\n", what);
+    EXPECT_MSG(slurp(folder / "bin" / "tool") == "#!/bin/sh\necho tool\n", what);
+}
+
+void test_archives_in_streams() {
+    const Bytes tar = sample_tar();
+    {  // an xz stream that holds a tar: `.tar`, not `.bin`, and a folder as well
+        const Bytes xz = compress(Codec::XZ, tar);
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(1000);
+        const size_t at = k.put(xz, 4);
+        k.fill(300);
+        const kernelinfo::Report r = kernelinfo::analyze(k.b);
+        EXPECT_MSG(r.embedded.size() == 1, std::to_string(r.embedded.size()));
+        if (r.embedded.size() != 1) return;
+        const kernelinfo::Embedded& e = r.embedded[0];
+        EXPECT_MSG(e.kind == "tar" && e.extension == "tar" && e.codec == Codec::XZ && e.inner.empty() && e.archive && e.offset == at && e.stored == xz.size() && e.data == tar, e.kind + "." + e.extension);
+        EXPECT_MSG(e.what == "xz stream of " + std::to_string(xz.size()) + " bytes that holds " + kSampleTarWhat + " (" + std::to_string(tar.size()) + " bytes)", e.what);
+        EXPECT(e.notes.empty() && e.text.empty());
+        EXPECT(r.initramfs.empty());
+
+        TempDir tmp;
+        const fs::path dir = tmp.path / "kernel_info";
+        const std::string base = "binaries/00_tar_" + hex_bare(at) + "_from_xz";
+        const std::vector<std::string> names = kernelinfo::write(r, dir);
+        EXPECT_MSG((names == std::vector<std::string>{"README.txt", "summary.txt", base + ".tar", base + "/", base + ".meta"}), names.empty() ? "no names" : names.back());
+        EXPECT(read_file(dir / (base + ".tar")) == tar);
+        expect_sample_folder(dir / "binaries", fs::path(base).filename().string(), "xz stream");
+        const std::string sum = slurp(dir / "summary.txt");
+        EXPECT_MSG(sum.find(" -> " + base + ".tar\n      as a folder: " + base + "/ and " + base + ".meta\n") != std::string::npos, sum);
+        EXPECT(sum.find("holds " + std::string(kSampleTarWhat)) != std::string::npos);
+        EXPECT(kernelinfo::summary(r) == sum);  // the summary of the report alone says the same when every folder could be made
+    }
+    {  // gzip in xz: the stream inside is decompressed too, and the name says both
+        const Bytes gz = compress(Codec::GZIP, tar);
+        const Bytes xz = compress(Codec::XZ, gz);
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(500);
+        const size_t at = k.put(xz, 4);
+        k.fill(300);
+        const kernelinfo::Report r = kernelinfo::analyze(k.b);
+        EXPECT_MSG(r.embedded.size() == 1, std::to_string(r.embedded.size()));
+        if (r.embedded.size() != 1) return;
+        const kernelinfo::Embedded& e = r.embedded[0];
+        EXPECT_MSG(e.kind == "tar" && e.extension == "tar" && e.codec == Codec::XZ && e.inner == std::vector<Codec>{Codec::GZIP} && e.archive && e.data == tar, e.kind);
+        EXPECT_MSG(e.what == "xz stream of " + std::to_string(xz.size()) + " bytes that holds a gzip stream that holds " + kSampleTarWhat + " (" + std::to_string(tar.size()) + " bytes)", e.what);
+        TempDir tmp;
+        const std::string base = "binaries/00_tar_" + hex_bare(at) + "_from_gzip_from_xz";
+        const std::vector<std::string> names = kernelinfo::write(r, tmp.path / "ki");
+        EXPECT_MSG((names == std::vector<std::string>{"README.txt", "summary.txt", base + ".tar", base + "/", base + ".meta"}), names.empty() ? "no names" : names.back());
+        expect_sample_folder(tmp.path / "ki" / "binaries", fs::path(base).filename().string(), "gzip in xz");
+    }
+    {  // as deep as it goes: four streams are decompressed (the one that is found and three inside it); a fifth is a file of its own
+        const Bytes four = compress(Codec::XZ, compress(Codec::GZIP, compress(Codec::BZIP2, compress(Codec::ZSTD, tar))));
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(300);
+        const size_t at4 = k.put(four, 4);
+        k.fill(300);
+        const Bytes five = compress(Codec::XZ, compress(Codec::GZIP, compress(Codec::BZIP2, compress(Codec::ZSTD, compress(Codec::LZ4, tar)))));
+        const size_t at5 = k.put(five, 4);
+        k.fill(300);
+        const kernelinfo::Report r = kernelinfo::analyze(k.b);
+        EXPECT_MSG(r.embedded.size() == 2, std::to_string(r.embedded.size()));
+        if (r.embedded.size() != 2) return;
+        EXPECT_MSG(r.embedded[0].offset == at4 && r.embedded[0].kind == "tar" && r.embedded[0].inner == (std::vector<Codec>{Codec::GZIP, Codec::BZIP2, Codec::ZSTD}) && r.embedded[0].data == tar, r.embedded[0].kind);
+        EXPECT_MSG(r.embedded[1].offset == at5 && r.embedded[1].kind == "lz4" && r.embedded[1].extension == "lz4" && r.embedded[1].inner.size() == 3 && !r.embedded[1].archive, r.embedded[1].kind);
+        EXPECT_MSG(r.embedded[1].data == compress(Codec::LZ4, tar), "the fifth stream is what it is");
+        TempDir tmp;
+        const std::vector<std::string> names = kernelinfo::write(r, tmp.path / "ki");
+        // (the name goes from the file outwards: the tar is in the zstd stream, that is in the bzip2 stream, that is in the gzip stream, that is in the xz stream)
+        const std::string file = "binaries/00_tar_" + hex_bare(at4) + "_from_zstd_from_bzip2_from_gzip_from_xz.tar";
+        EXPECT_MSG(std::find(names.begin(), names.end(), file) != names.end() && read_file(tmp.path / "ki" / file) == tar, names.size() > 2 ? names[2] : "none");
+    }
+    {  // a stream inside the stream that is not the whole of it (bytes behind it that are not zeros) is not taken apart; zeros behind it are padding
+        const Bytes gz = compress(Codec::GZIP, tar);
+        Bytes junk = gz;
+        append(junk, text_bytes("trailing bytes that belong to something else"));
+        Bytes padded = gz;
+        padded.resize(padded.size() + 40, 0);
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(300);
+        const size_t at1 = k.put(compress(Codec::XZ, junk), 4);
+        k.fill(300);
+        const size_t at2 = k.put(compress(Codec::XZ, padded), 4);
+        k.fill(300);
+        const kernelinfo::Report r = kernelinfo::analyze(k.b);
+        EXPECT_MSG(r.embedded.size() == 2, std::to_string(r.embedded.size()));
+        if (r.embedded.size() != 2) return;
+        EXPECT_MSG(r.embedded[0].offset == at1 && r.embedded[0].kind == "gzip" && r.embedded[0].extension == "gz" && r.embedded[0].inner.empty() && !r.embedded[0].archive && r.embedded[0].data == junk, r.embedded[0].kind);
+        EXPECT_MSG(r.embedded[1].offset == at2 && r.embedded[1].kind == "tar" && r.embedded[1].inner == std::vector<Codec>{Codec::GZIP} && r.embedded[1].archive && r.embedded[1].data == tar, r.embedded[1].kind);
+    }
+}
+
+void test_extensions_by_signature() {
+    // what a stream decompresses to is told by its signature, and the file gets the extension of what it is
+    std::string text;
+    for (int i = 0; i < 30; ++i) text += "Строка текста номер " + std::to_string(i) + ": the same in two languages\n";
+    Bytes png = text_bytes("\x89PNG\r\n\x1a\n");
+    png.resize(300, 0x11);
+    Bytes ext4(4096, 0);
+    set_le(ext4, 0x404, 1000, 4);
+    set_le(ext4, 0x418, 2, 4);
+    set_le(ext4, 0x438, 0xef53, 2);
+    set_le(ext4, 0x43a, 1, 2);
+    set_le(ext4, 0x44c, 1, 4);
+    set_le(ext4, 0x45c, 0x4, 4);
+    set_le(ext4, 0x460, 0x2c2, 4);
+    Bytes squash(512, 0x5a);
+    squash[0] = 'h', squash[1] = 's', squash[2] = 'q', squash[3] = 's';
+    const Bytes script = text_bytes("#!/system/bin/sh\nexport PATH=/system/bin\nexec /system/bin/app \"$@\"\n");
+    Bytes with_control = text_bytes("a text with a control character \x01 in the middle of it, which no text has");
+    static const char nul_text[] = "a text with a NUL in the middle \0 of it, which no text has";
+    Bytes with_nul = text_bytes(std::string_view(nul_text, sizeof nul_text - 1));
+    Bytes latin1 = text_bytes("a text in Latin-1: caf\xe9, which is not UTF-8 and so not text");
+    Bytes noise_data = filler(600, 77);
+    struct Case {
+        const char* label;
+        Bytes plain;
+        const char* kind;
+        const char* ext;
+    };
+    const std::vector<Case> cases = {
+        {"png", png, "png", "png"},
+        {"ext4", ext4, "ext4", "ext4"},
+        {"squashfs", squash, "squashfs", "squashfs"},
+        {"script", script, "script", "sh"},
+        {"utf-8 text", text_bytes(text), "text", "txt"},
+        {"a control character", with_control, "data", "bin"},
+        {"a NUL", with_nul, "data", "bin"},
+        {"latin-1", latin1, "data", "bin"},
+        {"noise", noise_data, "data", "bin"},
+    };
+    Img k;
+    k.put(arm64_header(0x80000, 0, 0xa));
+    std::vector<size_t> at;
+    for (const Case& c : cases) {
+        k.fill(200);
+        at.push_back(k.put(compress(Codec::GZIP, c.plain), 4));
+    }
+    k.fill(200);
+    const kernelinfo::Report r = kernelinfo::analyze(k.b);
+    EXPECT_MSG(r.embedded.size() == cases.size(), std::to_string(r.embedded.size()));
+    if (r.embedded.size() != cases.size()) return;
+    TempDir tmp;
+    const std::vector<std::string> names = kernelinfo::write(r, tmp.path / "ki");
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const kernelinfo::Embedded& e = r.embedded[i];
+        EXPECT_MSG(e.offset == at[i] && e.kind == cases[i].kind && e.extension == cases[i].ext && e.data == cases[i].plain && !e.archive, std::string(cases[i].label) + ": " + e.kind + "." + e.extension);
+        const std::string file = "binaries/0" + std::to_string(i) + "_" + cases[i].kind + "_" + hex_bare(at[i]) + "_from_gzip." + cases[i].ext;
+        EXPECT_MSG(std::find(names.begin(), names.end(), file) != names.end() && read_file(tmp.path / "ki" / file) == cases[i].plain, std::string(cases[i].label) + ": " + file);
+    }
+    const std::string sum = kernelinfo::summary(r);
+    EXPECT(sum.find("gzip stream of ") != std::string::npos && sum.find("that holds a PNG image") != std::string::npos);
+    EXPECT_MSG(sum.find("that holds an ext4 file system") != std::string::npos, "an ext4 file system");
+    EXPECT_MSG(sum.find("that holds a script for /system/bin/sh") != std::string::npos || sum.find("that holds a script for sh") != std::string::npos, "a script");
+}
+
+void test_archives_as_they_lie() {
+    const Bytes tar = sample_tar();
+    const Bytes zip = testing::zip_build({testing::zdir("lib/"), testing::zmember("lib/libx.so", std::string(400, 'x') + "\n"), testing::zmember("README", "a zip in a kernel\n", 0)});
+    testing::ZipOptions zip64_options;
+    zip64_options.zip64 = true;
+    const Bytes zip64 = testing::zip_build({testing::zmember("big.txt", std::string(300, 'z') + "\n"), testing::zmember("small", "64\n", 0)}, zip64_options);
+    const Bytes old_tar = testing::tar_build({testing::dir_member("old/"), testing::member("old/file", '0', "the old format has no magic word\n")}, testing::TarStyle::V7);
+    const Bytes ar = testing::ar_gnu({{"one.o", text_bytes("object one")}, {"two_with_a_long_name_for_a_header.o", text_bytes("object two")}});
+    Img k;
+    k.put(arm64_header(0x80000, 0, 0xa));
+    k.fill(400);
+    const size_t tar_at = k.put(tar, 512);
+    k.fill(300);
+    const size_t zip_at = k.put(zip, 4);
+    k.fill(300);
+    const size_t zip64_at = k.put(zip64, 4);
+    k.fill(300);
+    const size_t old_at = k.put(old_tar, 3);  // (not at a multiple of 512: nothing is)
+    k.fill(300);
+    const size_t ar_at = k.put(ar, 2);
+    k.fill(300);
+    const kernelinfo::Report r = kernelinfo::analyze(k.b);
+    EXPECT_MSG(r.embedded.size() == 5, std::to_string(r.embedded.size()));
+    if (r.embedded.size() != 5) return;
+    const kernelinfo::Embedded& t = r.embedded[0];
+    EXPECT_MSG(t.kind == "tar" && t.extension == "tar" && t.offset == tar_at && t.stored == tar.size() && t.codec == Codec::NONE && t.inner.empty() && t.archive && t.data == tar, t.kind);
+    EXPECT_MSG(t.what == kSampleTarWhat, t.what);
+    const kernelinfo::Embedded& z = r.embedded[1];
+    EXPECT_MSG(z.kind == "zip" && z.extension == "zip" && z.offset == zip_at && z.stored == zip.size() && z.codec == Codec::NONE && z.archive && z.data == zip, z.kind);
+    EXPECT_MSG(z.what.rfind("a zip archive (zip), 2 files, 1 directory, ", 0) == 0, z.what);
+    const kernelinfo::Embedded& z64 = r.embedded[2];
+    EXPECT_MSG(z64.kind == "zip" && z64.offset == zip64_at && z64.stored == zip64.size() && z64.archive && z64.data == zip64, z64.kind + " at " + hx(z64.offset));
+    EXPECT_MSG(z64.what.rfind("a zip archive (zip64), 2 files, ", 0) == 0, z64.what);
+    const kernelinfo::Embedded& o = r.embedded[3];
+    EXPECT_MSG(o.kind == "tar" && o.offset == old_at && o.stored == old_tar.size() && o.archive && o.data == old_tar, o.kind + " at " + hx(o.offset));
+    EXPECT_MSG(o.what.rfind("a tar archive (old format), 1 file, 1 directory, ", 0) == 0, o.what);
+    const kernelinfo::Embedded& a = r.embedded[4];
+    EXPECT_MSG(a.kind == "ar" && a.extension == "a" && a.offset == ar_at && a.stored == ar.size() && a.archive && a.data == ar, a.kind);
+    EXPECT_MSG(a.what.rfind("an ar archive (GNU ar), 2 files, ", 0) == 0, a.what);
+
+    TempDir tmp;
+    const fs::path dir = tmp.path / "kernel_info";
+    const std::string tb = "binaries/00_tar_" + hex_bare(tar_at), zb = "binaries/01_zip_" + hex_bare(zip_at), z6 = "binaries/02_zip_" + hex_bare(zip64_at),
+                      ob = "binaries/03_tar_" + hex_bare(old_at), ab = "binaries/04_ar_" + hex_bare(ar_at);
+    const std::vector<std::string> names = kernelinfo::write(r, dir);
+    const std::vector<std::string> want = {"README.txt", "summary.txt", tb + ".tar", tb + "/", tb + ".meta", zb + ".zip", zb + "/", zb + ".meta", z6 + ".zip", z6 + "/", z6 + ".meta",
+                                           ob + ".tar", ob + "/", ob + ".meta", ab + ".a", ab + "/", ab + ".meta"};
+    EXPECT(names == want);
+    EXPECT(read_file(dir / (tb + ".tar")) == tar && read_file(dir / (zb + ".zip")) == zip && read_file(dir / (z6 + ".zip")) == zip64 && read_file(dir / (ob + ".tar")) == old_tar && read_file(dir / (ab + ".a")) == ar);
+    expect_sample_folder(dir / "binaries", fs::path(tb).filename().string(), "tar");
+    EXPECT(slurp(dir / zb / "lib" / "libx.so") == std::string(400, 'x') + "\n" && slurp(dir / zb / "README") == "a zip in a kernel\n");
+    EXPECT(slurp(dir / z6 / "big.txt") == std::string(300, 'z') + "\n" && slurp(dir / z6 / "small") == "64\n");
+    EXPECT(slurp(dir / ob / "old" / "file") == "the old format has no magic word\n");
+    EXPECT(slurp(dir / ab / "one.o") == "object one" && slurp(dir / ab / "two_with_a_long_name_for_a_header.o") == "object two");
+    EXPECT_MSG(kernelinfo::one_line(r).find("5 embedded files") != std::string::npos, kernelinfo::one_line(r));
+}
+
+void test_archives_that_are_not() {
+    // what looks like an archive, and is not: the "ustar" of a tar at the place it is, and a checksum that is not the header's; the end record of a zip
+    // whose directory is not there; "!<arch>" and a first member that is not one
+    Bytes fake_tar = testing::tar_build({testing::member("a.txt", '0', "tar")});
+    fake_tar[20] ^= 0x01;  // the header's checksum is not the header's
+    Bytes fake_zip = testing::zip_build({testing::zmember("a.txt", "zip", 0)});
+    fake_zip[0] = 'X';  // no signature of a member where the directory says the archive begins
+    Bytes fake_ar = text_bytes("!<arch>\nthis is not the header of a member, not at all, nothing like it, nope");
+    Img k;
+    k.put(arm64_header(0x80000, 0, 0xa));
+    k.fill(300);
+    k.put(fake_tar, 512);
+    k.fill(300);
+    k.put(fake_zip, 4);
+    k.fill(300);
+    k.put(fake_ar, 2);
+    k.fill(300);
+    const kernelinfo::Report r = kernelinfo::analyze(k.b);
+    EXPECT_MSG(r.embedded.empty(), r.embedded.empty() ? "" : r.embedded[0].kind + " at " + hx(r.embedded[0].offset));
+}
+
+void test_archives_inside_what_is_reported() {
+    const Bytes tar_inner = sample_tar();
+    {  // a tar in the files of an initramfs that lies in the kernel as it is is a file of the initramfs: the folder of the initramfs has it
+        const Bytes initramfs = newc_archive({CItem{"init", 0100755, text_bytes("#!/bin/sh\n")}, CItem{"payload.tar", 0100644, tar_inner}});
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(300);
+        const size_t at = k.put(initramfs, 4);
+        k.fill(300);
+        const kernelinfo::Report r = kernelinfo::analyze(k.b);
+        EXPECT_MSG(r.initramfs.size() == 1 && r.initramfs[0].offset == at && r.embedded.empty(), std::to_string(r.initramfs.size()) + " " + std::to_string(r.embedded.size()));
+    }
+    {  // an ELF and a device tree inside a tar that lies in the kernel as it is are files of that tar, not files of the kernel
+        const Bytes elf = elf64(300, false);
+        const Bytes tree = dtb_of("Inside A Tar");
+        const Bytes tar = testing::tar_build({testing::member("bin/prog", '0', std::string_view(reinterpret_cast<const char*>(elf.data()), elf.size()), 0755),
+                                              testing::member("boot/board.dtb", '0', std::string_view(reinterpret_cast<const char*>(tree.data()), tree.size()))});
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(300);
+        const size_t at = k.put(tar, 512);
+        k.fill(300);
+        const size_t elf_at = k.put(elf, 8);
+        k.fill(300);
+        const kernelinfo::Report r = kernelinfo::analyze(k.b);
+        EXPECT_MSG(r.embedded.size() == 2, std::to_string(r.embedded.size()));
+        if (r.embedded.size() == 2) EXPECT(r.embedded[0].kind == "tar" && r.embedded[0].offset == at && r.embedded[1].kind == "elf" && r.embedded[1].offset == elf_at);
+    }
+    {  // a compressed stream inside a tar that lies in the kernel as it is is a file of that tar too
+        const Bytes tar = testing::tar_build({testing::member("data/blob.gz", '0', str_of(compress(Codec::GZIP, text_bytes(std::string(500, 'g')))))});
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(300);
+        const size_t at = k.put(tar, 512);
+        k.fill(300);
+        const kernelinfo::Report r = kernelinfo::analyze(k.b);
+        EXPECT_MSG(r.embedded.size() == 1 && r.embedded[0].kind == "tar" && r.embedded[0].offset == at, std::to_string(r.embedded.size()));
+    }
+    {  // two tars one after the other, and the second inside the first one's padding is not a thing: each is where it is
+        const Bytes a = testing::tar_build({testing::member("a", '0', "first")});
+        const Bytes b = testing::tar_build({testing::member("b", '0', "second")});
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(300);
+        const size_t a_at = k.put(a, 512);
+        const size_t b_at = k.put(b, 512);
+        k.fill(300);
+        const kernelinfo::Report r = kernelinfo::analyze(k.b);
+        EXPECT_MSG(r.embedded.size() == 2 && r.embedded[0].offset == a_at && r.embedded[1].offset == b_at && r.embedded[0].data == a && r.embedded[1].data == b, std::to_string(r.embedded.size()));
+    }
+}
+
+void test_archive_notes() {
+    // a tar with a name that goes up through '..': the folder has what can be, the summary says what is left out and why, and nothing throws
+    const Bytes tar = testing::tar_build({testing::member("good.txt", '0', "good"), testing::member("../evil.txt", '0', "evil"), testing::member("also/good.txt", '0', "also good")});
+    const Bytes only_bad = testing::tar_build({testing::member("../one", '0', "1"), testing::member("/../two/../../x", '0', "2")});
+    Img k;
+    k.put(arm64_header(0x80000, 0, 0xa));
+    k.fill(300);
+    const size_t at1 = k.put(compress(Codec::XZ, tar), 4);
+    k.fill(300);
+    const size_t at2 = k.put(compress(Codec::XZ, only_bad), 4);
+    k.fill(300);
+    const kernelinfo::Report r = kernelinfo::analyze(k.b);
+    EXPECT_MSG(r.embedded.size() == 2, std::to_string(r.embedded.size()));
+    if (r.embedded.size() != 2) return;
+    EXPECT_MSG(r.embedded[0].offset == at1 && r.embedded[0].archive && r.embedded[0].notes.size() == 1 && r.embedded[0].notes[0].find("../evil.txt: it is left out, its name goes up through '..'") != std::string::npos,
+               r.embedded[0].notes.empty() ? "no notes" : r.embedded[0].notes[0]);
+    EXPECT_MSG(r.embedded[0].what.find("2 files") != std::string::npos && r.embedded[0].what.find("1 member left out") != std::string::npos, r.embedded[0].what);
+    // everything left out: it is a tar all the same (the file is there and says so), and there is no folder to make
+    EXPECT_MSG(r.embedded[1].offset == at2 && r.embedded[1].kind == "tar" && r.embedded[1].extension == "tar" && !r.embedded[1].archive && r.embedded[1].data == only_bad && r.embedded[1].notes.size() == 2, r.embedded[1].what);
+
+    TempDir tmp;
+    const fs::path dir = tmp.path / "kernel_info";
+    const std::string b1 = "binaries/00_tar_" + hex_bare(at1) + "_from_xz", b2 = "binaries/01_tar_" + hex_bare(at2) + "_from_xz";
+    const std::vector<std::string> names = kernelinfo::write(r, dir);
+    EXPECT_MSG((names == std::vector<std::string>{"README.txt", "summary.txt", b1 + ".tar", b1 + "/", b1 + ".meta", b2 + ".tar"}), names.empty() ? "no names" : names.back());
+    EXPECT(slurp(dir / b1 / "good.txt") == "good" && slurp(dir / b1 / "also" / "good.txt") == "also good");
+    EXPECT(!fs::exists(dir / "binaries" / "evil.txt") && !fs::exists(dir / "evil.txt") && !fs::exists(tmp.path / "evil.txt"));
+    EXPECT(!fs::exists(dir / (b2 + "/")) && !fs::exists(dir / (b2 + ".meta")));
+    const std::string sum = slurp(dir / "summary.txt");
+    EXPECT_MSG(sum.find("      ../evil.txt: it is left out, its name goes up through '..'\n") != std::string::npos, sum);
+    EXPECT_MSG(sum.find(" -> " + b2 + ".tar\n      ../one: it is left out") != std::string::npos, sum);
+    EXPECT(sum.find(b2 + "/") == std::string::npos);  // no folder was made, and none is promised
+}
+
+void test_archive_folder_failure() {
+    // a folder that cannot be made (the name of the folder is a file that is in the way) is said in the summary, and the rest is written
+    const Bytes tar = sample_tar();
+    Img k;
+    k.put(arm64_header(0x80000, 0, 0xa));
+    k.fill(300);
+    const size_t at = k.put(compress(Codec::GZIP, tar), 4);
+    k.fill(300);
+    const kernelinfo::Report r = kernelinfo::analyze(k.b);
+    EXPECT_MSG(r.embedded.size() == 1 && r.embedded[0].archive, std::to_string(r.embedded.size()));
+    if (r.embedded.size() != 1) return;
+    TempDir tmp;
+    const fs::path dir = tmp.path / "kernel_info";
+    const std::string base = "binaries/00_tar_" + hex_bare(at) + "_from_gzip";
+    fs::create_directories(dir / "binaries");
+    write_file(dir / base, text_bytes("a file where the folder would be"));  // in the way
+    std::vector<std::string> names;
+    try {
+        names = kernelinfo::write(r, dir);
+    } catch (const std::exception& e) {
+        EXPECT_MSG(false, std::string("write threw: ") + e.what());
+        return;
+    }
+    EXPECT_MSG(std::find(names.begin(), names.end(), base + ".tar") != names.end() && std::find(names.begin(), names.end(), base + "/") == names.end(), "the file is written, the folder is not");
+    EXPECT(read_file(dir / (base + ".tar")) == tar);
+    const std::string sum = slurp(dir / "summary.txt");
+    EXPECT_MSG(sum.find("      as a folder: not made (") != std::string::npos && sum.find("      as a folder: " + base + "/ and ") == std::string::npos, sum);
+    EXPECT(names.size() >= 2 && names[0] == "README.txt" && names[1] == "summary.txt");
+}
+
+void test_archives() {
+    test_archives_in_streams();
+    test_extensions_by_signature();
+    test_archives_as_they_lie();
+    test_archives_that_are_not();
+    test_archives_inside_what_is_reported();
+    test_archive_notes();
+    test_archive_folder_failure();
+}
+
 // ------------------------------------------------------------------------------------------------- bytes that are not what they should be --
 
 std::string fingerprint(const kernelinfo::Report& r) {
@@ -1892,6 +2284,7 @@ int run_kinfo_tests() {
     test_embedded();
     test_full_and_write(full);
     test_write_small();
+    test_archives();
     test_robust(full);
     test_noise();
     std::printf("kinfo: %d checks, %d failures\n", g_checks, g_failures);

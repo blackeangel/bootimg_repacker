@@ -11,10 +11,12 @@
 #include <set>
 #include <string_view>
 
+#include "abr/archive.hpp"
 #include "abr/asn1.hpp"
 #include "abr/cpio.hpp"
 #include "abr/dts.hpp"
 #include "abr/fdt.hpp"
+#include "abr/filetype.hpp"
 #include "abr/kernel.hpp"
 #include "abr/parallel.hpp"
 #include "abr/sha.hpp"
@@ -28,6 +30,9 @@ constexpr size_t kMaxRetained = size_t{384} << 20;        // the most plain data
 constexpr size_t kMaxItems = 64;                          // the most of one kind of thing that is reported
 constexpr size_t kMaxStreamTries = 96;                    // the most streams that are tried (the magics are checked first)
 constexpr size_t kMaxCpioTries = 256;
+constexpr size_t kMaxArchiveTries = 256;                  // the most places that look like the start of an archive that are tried
+constexpr size_t kMaxArchiveCandidates = size_t{1} << 18; // the most places that are collected (every member of a tar has a header that looks like a start)
+constexpr size_t kMaxNesting = 3;                         // a stream inside a stream inside a stream: no deeper is looked into
 constexpr size_t kMaxCertificate = 64 * 1024;             // a certificate or a PEM block is smaller than this
 constexpr size_t kMaxLine = 1024;                         // a banner is shorter than this
 constexpr size_t kZImageStubSearch = 0x20000;             // the decompressor of a zImage is in the first bytes: the stream is within them
@@ -85,14 +90,6 @@ std::string text_at(const Bytes& d, size_t at, size_t limit = kMaxLine) {
 bool all_bytes(const uint8_t* p, size_t n, uint8_t value) {
     for (size_t i = 0; i < n; ++i)
         if (p[i] != value) return false;
-    return true;
-}
-
-bool looks_like_text(const Bytes& d) {
-    const size_t n = std::min<size_t>(d.size(), 4096);
-    if (n < 8) return false;
-    for (size_t i = 0; i < n; ++i)
-        if (!(printable(d[i]) || d[i] == '\n' || d[i] == '\t' || d[i] == '\r')) return false;
     return true;
 }
 
@@ -770,6 +767,7 @@ void find_elf_and_trees(const Bytes& d, std::vector<Embedded>& out) {
         if (auto e = elf_at(d, at)) {
             Embedded x;
             x.kind = "elf";
+            x.extension = "elf";
             x.what = e->what;
             x.offset = at;
             x.stored = e->size;
@@ -787,6 +785,7 @@ void find_elf_and_trees(const Bytes& d, std::vector<Embedded>& out) {
         if (!fits(d, at, total)) return true;
         Embedded x;
         x.kind = "dtb";
+        x.extension = "dtb";
         x.offset = at;
         x.stored = total;
         x.data.assign(d.begin() + static_cast<std::ptrdiff_t>(at), d.begin() + static_cast<std::ptrdiff_t>(at + total));
@@ -806,20 +805,57 @@ void find_elf_and_trees(const Bytes& d, std::vector<Embedded>& out) {
 
 // -------------------------------------------------------------------------------------------------------- initramfs, streams --
 
-std::string classify(const Bytes& plain) {
-    if (plain.size() >= 4 && std::memcmp(plain.data(), "\x7f" "ELF", 4) == 0) return "elf";
-    if (plain.size() >= 4 && std::memcmp(plain.data(), "\xd0\x0d\xfe\xed", 4) == 0) return "dtb";
-    if (looks_like_text(plain)) return "text";
-    return "data";
+// What the bytes of a stream that was decompressed are. A stream inside it is decompressed too (a few times, not more), and an archive is read
+// for what it holds.
+struct Content {
+    filetype::Type type;
+    Bytes plain;                     // what is left after the streams that were inside
+    std::vector<Codec> inner;        // those streams, the outermost first
+    std::vector<std::string> via;    // ... as phrases ("a gzip stream")
+    std::string phrase;              // what `plain` is, to read after "holds"
+    bool archive = false;            // an archive that can be a folder
+    std::vector<std::string> notes;  // what is left out of that folder
+};
+
+Content examine(Bytes plain) {
+    Content c;
+    for (size_t depth = 0;; ++depth) {
+        c.type = filetype::identify(plain);
+        if (!c.type.codec || depth >= kMaxNesting) break;
+        Bytes next;
+        try {
+            size_t consumed = 0;
+            std::string damage;
+            next = decompress(*c.type.codec, plain, kMaxStreamPlain, &damage, &consumed);
+            // a stream that is the whole of the bytes (zeros behind it are the padding of a field)
+            const bool whole = consumed == plain.size() || all_bytes(plain.data() + consumed, plain.size() - consumed, 0);
+            if (!damage.empty() || next.empty() || !whole) break;
+        } catch (const std::exception&) {
+            break;
+        }
+        c.inner.push_back(*c.type.codec);
+        c.via.push_back(c.type.description);
+        plain = std::move(next);
+    }
+    c.plain = std::move(plain);
+    c.phrase = c.type.description;
+    if (c.type.archive) {
+        std::string error;
+        if (const auto opened = archive::open(c.plain, error)) {
+            c.phrase = archive::describe(*opened);
+            c.notes = opened->notes;
+            c.archive = opened->files + opened->directories + opened->links + opened->others > 0;
+        } else {
+            c.phrase = c.type.description + " that cannot be read as a folder (" + error + ")";
+        }
+    }
+    return c;
 }
 
-std::string stream_what(const std::string& kind, Codec codec, size_t stored, size_t plain) {
+std::string stream_what(const Content& c, Codec codec, size_t stored) {
     std::string s = std::string(codec_name(codec)) + " stream of " + std::to_string(stored) + " bytes that holds ";
-    if (kind == "elf") s += "an ELF file";
-    else if (kind == "dtb") s += "a device tree";
-    else if (kind == "text") s += "text";
-    else s += "data";
-    return s + " (" + std::to_string(plain) + " bytes)";
+    for (const std::string& v : c.via) s += v + " that holds ";
+    return s + c.phrase + " (" + std::to_string(c.plain.size()) + " bytes)";
 }
 
 // The archives that are linked into the kernel as they are.
@@ -844,6 +880,73 @@ void find_plain_cpio(const Bytes& d, std::vector<Initramfs>& out) {
     }
 }
 
+// Archives that lie in the kernel as they are: a tar (the "ustar" of its header is at byte 257 of it; the old format has no such word, and its header is
+// told by the checksum, which every writer puts at byte 148 as six octal digits, a NUL and a blank), a zip (found by its end record, also the zip64 one: the
+// directory that the record names is at the start of the archive, whose first bytes are the signature of a member), an ar archive ("!<arch>\n").
+// Where an archive may begin is only collected here; archive::probe() decides.
+void find_plain_archives(const Bytes& d, std::vector<Embedded>& out) {
+    struct Place {
+        size_t start, end;
+    };
+    std::vector<Place> places;
+    const auto room = [&] { return places.size() < kMaxArchiveCandidates; };
+    each_match(d, "ustar", 257, [&](size_t at) {
+        if (at >= 257) places.push_back({at - 257, d.size()});
+        return room();
+    });
+    for (size_t i = 155; i < d.size() && room(); ++i) {  // (the old format: no "ustar" at byte 257 of the block, a checksum that has the usual form)
+        if (d[i] != ' ' || d[i - 1] != 0) continue;
+        bool octal = true;
+        for (size_t k = 2; k <= 7 && octal; ++k) octal = d[i - k] >= '0' && d[i - k] <= '7';
+        const size_t start = i - 155;
+        if (octal && start + 512 <= d.size() && std::memcmp(d.data() + start + 257, "ustar", 5) != 0) places.push_back({start, d.size()});
+    }
+    each_match(d, "!<arch>\n", 0, [&](size_t at) { return places.push_back({at, d.size()}), room(); });
+    each_match(d, std::string_view("PK\x05\x06", 4), 0, [&](size_t at) {
+        if (!fits(d, at, 22)) return true;
+        const size_t end = at + 22 + rd16(d, at + 20);
+        if (end > d.size()) return true;
+        uint64_t cd_size = rd32(d, at + 12), cd_offset = rd32(d, at + 16);
+        size_t cd_end = at;  // where the central directory ends: at the end record, or at the zip64 record that is in front of the locator in front of it
+        if (cd_size == 0xffffffffu || cd_offset == 0xffffffffu) {
+            constexpr size_t kLocator = 20, kRecord = 56;  // (a zip64 record that has no data of its own after the fixed part: what the writers make)
+            if (at < kLocator + kRecord || rd32(d, at - kLocator) != 0x07064b50u || rd32(d, at - kLocator - kRecord) != 0x06064b50u || rd64(d, at - kLocator - kRecord + 4) != kRecord - 12) return true;
+            cd_end = at - kLocator - kRecord;
+            cd_size = rd64(d, cd_end + 40);
+            cd_offset = rd64(d, cd_end + 48);
+        }
+        if (cd_size > cd_end || cd_offset > cd_end - cd_size) return true;
+        const size_t start = cd_end - static_cast<size_t>(cd_size) - static_cast<size_t>(cd_offset);
+        if (fits(d, start, 4) && std::memcmp(d.data() + start, "PK\x03\x04", 4) == 0) places.push_back({start, end});
+        return room();
+    });
+    std::sort(places.begin(), places.end(), [](const Place& a, const Place& b) { return a.start < b.start; });
+    size_t covered = 0, tries = 0, retained = 0;
+    for (const Place& p : places) {
+        if (p.start < covered) continue;
+        if (++tries > kMaxArchiveTries || out.size() >= kMaxItems) break;
+        const auto probe = archive::probe(d.data() + p.start, p.end - p.start);
+        if (!probe || probe->kind == archive::Kind::Cpio || probe->members == 0 || probe->length == 0) continue;
+        std::string error;
+        const auto opened = archive::open(d.data() + p.start, probe->length, error);
+        if (!opened) continue;
+        retained += probe->length;
+        if (retained > kMaxRetained) break;
+        const filetype::Type type = filetype::identify(d.data() + p.start, probe->length);
+        Embedded x;
+        x.kind = type.kind;
+        x.extension = type.extension;
+        x.what = archive::describe(*opened);
+        x.offset = p.start;
+        x.stored = probe->length;
+        x.data.assign(d.begin() + static_cast<std::ptrdiff_t>(p.start), d.begin() + static_cast<std::ptrdiff_t>(p.start + probe->length));
+        x.archive = opened->files + opened->directories + opened->links + opened->others > 0;
+        x.notes = opened->notes;
+        out.push_back(std::move(x));
+        covered = p.start + probe->length;
+    }
+}
+
 // The streams in the kernel: the one that holds an archive is an initramfs, the others are files.
 void find_streams(const Bytes& d, std::vector<Initramfs>& initramfs, std::vector<Embedded>& embedded) {
     size_t end = 0, tries = 0, retained = 0;
@@ -854,10 +957,10 @@ void find_streams(const Bytes& d, std::vector<Initramfs>& initramfs, std::vector
         auto s = try_stream(d, c, kMaxStreamPlain);
         if (!s) continue;
         end = s->offset + s->stored;
-        retained += s->plain.size();
-        if (retained > kMaxRetained) break;
         std::string error;
         if (s->plain.size() >= 6 && std::memcmp(s->plain.data(), "07070", 5) == 0 && (s->plain[5] == '1' || s->plain[5] == '2')) {
+            retained += s->plain.size();
+            if (retained > kMaxRetained) break;
             if (const auto parsed = cpio::parse(s->plain, error)) {
                 Initramfs x;
                 x.offset = s->offset;
@@ -868,20 +971,28 @@ void find_streams(const Bytes& d, std::vector<Initramfs>& initramfs, std::vector
                 initramfs.push_back(std::move(x));
                 continue;
             }
+            retained -= s->plain.size();
         }
+        Content c2 = examine(std::move(s->plain));
+        retained += c2.plain.size();
+        if (retained > kMaxRetained) break;
         Embedded x;
-        x.kind = classify(s->plain);
+        x.kind = c2.type.kind;
+        x.extension = c2.type.extension;
         x.offset = s->offset;
         x.stored = s->stored;
         x.codec = s->codec;
-        x.what = stream_what(x.kind, s->codec, s->stored, s->plain.size());
+        x.inner = std::move(c2.inner);
+        x.what = stream_what(c2, s->codec, s->stored);
+        x.archive = c2.archive;
+        x.notes = std::move(c2.notes);
         if (x.kind == "dtb") {
             try {
-                x.text = dts::print(fdt::parse(s->plain));
+                x.text = dts::print(fdt::parse(c2.plain));
             } catch (const std::exception&) {
             }
         }
-        x.data = std::move(s->plain);
+        x.data = std::move(c2.plain);
         embedded.push_back(std::move(x));
         if (embedded.size() >= kMaxItems) break;
     }
@@ -942,7 +1053,7 @@ Report analyze(const Bytes& kernel) {
         }
 
         std::vector<Initramfs> cpio_plain, cpio_streams;
-        std::vector<Embedded> streams, files;
+        std::vector<Embedded> streams, files, archives;
         std::vector<Certificate> certs;
         const auto guarded = [](auto&& job) {
             return [job = std::forward<decltype(job)>(job)]() {
@@ -958,6 +1069,7 @@ Report analyze(const Bytes& kernel) {
             guarded([&] { r.kallsyms = kallsyms::find(flat); }),
             guarded([&] { find_streams(flat, cpio_streams, streams); }),
             guarded([&] { find_plain_cpio(flat, cpio_plain); }),
+            guarded([&] { find_plain_archives(flat, archives); }),
             guarded([&] { certs = find_certificates(flat); }),
             guarded([&] { find_elf_and_trees(flat, files); }),
         });
@@ -966,8 +1078,19 @@ Report analyze(const Bytes& kernel) {
         for (Initramfs& x : cpio_streams) r.initramfs.push_back(std::move(x));
         std::sort(r.initramfs.begin(), r.initramfs.end(), [](const Initramfs& a, const Initramfs& b) { return a.offset < b.offset; });
         r.certificates = std::move(certs);
+        // An archive inside the initramfs that lies in the kernel as it is is one of its files: the folder of the initramfs has it.
+        std::erase_if(archives, [&](const Embedded& a) {
+            return std::any_of(r.initramfs.begin(), r.initramfs.end(), [&](const Initramfs& i) { return i.codec == Codec::NONE && a.offset >= i.offset && a.offset < i.offset + i.stored; });
+        });
+        // What is inside an archive that lies in the kernel as it is is in the folder of that archive: it is not reported a second time.
+        const auto inside_an_archive = [&](const Embedded& e) {
+            return std::any_of(archives.begin(), archives.end(), [&](const Embedded& a) { return e.offset >= a.offset && e.offset < a.offset + a.stored; });
+        };
+        std::erase_if(files, inside_an_archive);
+        std::erase_if(streams, inside_an_archive);
         r.embedded = std::move(files);
         for (Embedded& x : streams) r.embedded.push_back(std::move(x));
+        for (Embedded& x : archives) r.embedded.push_back(std::move(x));
         std::sort(r.embedded.begin(), r.embedded.end(), [](const Embedded& a, const Embedded& b) { return a.offset < b.offset; });
 
         if (p.end > 0 && p.end < kernel.size()) {

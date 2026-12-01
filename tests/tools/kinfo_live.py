@@ -14,6 +14,9 @@ uImage and a FIT with two kernels (made by `mkimage`), a Sony ELF, a Rockchip KR
   * `pack` never reads kernel_info/: the image comes back byte for byte with the folder there, gone, changed, replaced by a file or by a FIFO
   * unpacking again replaces what abr wrote before (and only that), `--no-kernel-info` writes nothing and removes what an earlier unpack wrote, a folder
     that is somebody's is not touched, the second kernel of an image is kernel_info_2
+  * archives in a kernel -- tar (GNU, pax, ustar, old), zip (deflate, stored, bzip2, zip64, LZMA), ar, cpio, as they lie and inside xz, gzip, bzip2, zstd, lz4
+    and lzop streams (also one inside another), all made by the real programs -- are written under the name of what they are (`.tar`, `.zip`, `.a`, not
+    `.bin`), and each is a folder as well: the names, bytes, link targets, modes, owners and times of what went into the archive are what the folder has
   * the number of threads changes nothing of what is written
   * damaged kernels (bytes changed inside every piece, cut short) never make an unpack fail, and what was unpacked packs again
   * with the real images of a directory (ABR_REAL_IMAGES): the symbols are checked against the kernel itself -- the address of `linux_proc_banner` minus
@@ -22,8 +25,8 @@ uImage and a FIT with two kernels (made by `mkimage`), a Sony ELF, a Rockchip KR
 
   kinfo_live.py ABR WORKDIR [REAL_IMAGE_DIRECTORY]
 
-One FAIL line for each check that does not hold; exit status 1 when there is one. `cpio`, `dtc`, `openssl`, `mkimage`, `readelf` and `gcc` are the judges
-and the makers; a piece whose program is not installed is a SKIP line and the rest runs.
+One FAIL line for each check that does not hold; exit status 1 when there is one. `cpio`, `dtc`, `openssl`, `mkimage`, `readelf`, `gcc`, `tar`, `zip`, `7z`, `ar` and
+the compressors are the judges and the makers; a piece whose program is not installed is a SKIP line and the rest runs.
 """
 import datetime
 import gzip
@@ -37,6 +40,9 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
+import types
+import zipfile
 import zlib
 
 TOOLS = os.path.dirname(os.path.abspath(__file__))
@@ -50,7 +56,7 @@ spec = importlib.util.spec_from_file_location("fixtures", os.path.join(TOOLS, "f
 fx = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fx)
 
-HAVE = {name: shutil.which(name) is not None for name in ("openssl", "cpio", "dtc", "mkimage", "readelf", "gcc")}
+HAVE = {name: shutil.which(name) is not None for name in ("openssl", "cpio", "dtc", "mkimage", "readelf", "gcc", "tar", "zip", "7z", "ar", "xz", "gzip", "bzip2", "zstd", "lz4", "lzop")}
 WINE = "/winebin/" in ABR.replace("\\", "/")  # abr.exe under wine (tests/run_tests.sh): every run starts a process of its own, and a link or a FIFO is not what Windows has
 
 
@@ -908,6 +914,10 @@ def main():
         else:
             fit_two_kernels(plain, kernel, ramdisk)
 
+    # ------------------------------------------------------------------------------------------------------------------- archives in kernels
+    with live.section("archives in kernels"):
+        archives_in_kernels()
+
     # ------------------------------------------------------------------------------------------------------------------ every kallsyms layout
     with live.section("kallsyms layouts"):
         kallsyms_layouts()
@@ -923,6 +933,361 @@ def main():
         else:
             real_kernels()
     return live.finish("kinfo_live")
+
+
+# ============================================================================================================================ archives in kernels ==
+# A kernel carries archives: a tar of the firmware that a driver loads, a zip, an ar of objects, as they are or in a stream. abr names what it finds by
+# what it is (`.tar`, not `.bin`) and writes an archive that it can read as a folder as well. The real programs make the archives from a folder that this
+# driver made, so what went in is known from the file system: it is what the folder of abr has to hold.
+ARCHIVE_TIME = 1700000000
+META_LINE = re.compile(r"^([dflcbps]) ([0-7]{4}) (\d+) (\d+) (\d+) (\S+) (.*)$")
+CODEC_COMMAND = {"xz": ["xz", "-9e", "-c"], "gzip": ["gzip", "-9", "-n", "-c"], "bzip2": ["bzip2", "-9", "-c"], "zstd": ["zstd", "-19", "-q", "-c"],
+                 "lz4": ["lz4", "-9", "-q", "-c"], "lzo": ["lzop", "-9", "-q", "-c"]}  # (the names are the ones abr puts in a file name)
+CAN_CHOWN = hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+def short_size(n):
+    """The way archive::describe() writes the size of the data: 24 bytes, 30.2 KiB, 1.4 MiB."""
+    if n < 1024:
+        return "%d bytes" % n
+    if n < 1 << 20:
+        return "%.1f KiB" % (n / 1024)
+    return "%.1f MiB" % (n / (1 << 20))
+
+
+def plural(n, one, many):
+    return "%d %s" % (n, one if n == 1 else many)
+
+
+def archive_source(name, *, long_names, links):
+    """A folder of what an archive holds, made new: files with modes, a UTF-8 name, an empty file, an empty directory and (when `links`) symbolic links
+    (one of them to a place that is not there) and a hard link; a time of its own for every path (an even second, which is what a zip can keep), and
+    owners when the driver may change them. -> the path of the folder."""
+    root = live.fresh(name)
+    rnd = random.Random(20261130)
+    os.makedirs(root)
+
+    def put(rel, content, mode=0o644):
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write(path, content)
+        os.chmod(path, mode)
+
+    for d in ("bin", "etc", "lib", "docs"):
+        os.makedirs(os.path.join(root, d), exist_ok=True)
+    os.makedirs(os.path.join(root, "empty_dir"), exist_ok=True)
+    os.chmod(os.path.join(root, "empty_dir"), 0o700)
+    put("bin/tool", b"#!/bin/sh\necho tool\n", 0o755)
+    put("bin/data.bin", rnd.randbytes(5000))
+    put("etc/hosts", b"127.0.0.1 localhost\n")
+    put("etc/secret", b"top secret\n", 0o600)
+    put("etc/empty.conf", b"")
+    put("lib/libx.so", bytes(range(256)) * 20, 0o755)
+    put("données/café.txt", "café, кафе\n".encode("utf-8"))
+    for i in range(40):
+        put("docs/note%02d.txt" % i, ("note number %d\n" % i).encode() * (i + 1))
+    put("big/blob.bin", rnd.randbytes(100000))
+    if long_names:
+        put("deep/" + "d" * 60 + "/" + "f" * 130 + ".txt", b"a name of more than a hundred bytes\n")
+    if links:
+        os.symlink("hosts", os.path.join(root, "etc", "hosts.link"))
+        os.symlink("tool", os.path.join(root, "bin", "tool.link"))
+        os.symlink("/system/lib/libx.so", os.path.join(root, "lib", "absolute"))
+        os.link(os.path.join(root, "etc", "hosts"), os.path.join(root, "etc", "hosts.hard"))
+    if CAN_CHOWN:
+        for rel in ("etc/secret", "bin/tool", "docs"):
+            os.chown(os.path.join(root, rel), 1000, 100)
+    paths = sorted(os.path.join(a, n) for a, ds, fs in os.walk(root) for n in ds + fs)
+    for i, path in enumerate(paths):
+        os.utime(path, (ARCHIVE_TIME + 2 * i, ARCHIVE_TIME + 2 * i), follow_symlinks=False)
+    return root
+
+
+def flat_source():
+    """The files of an ar archive: no folders, names that are shorter and longer than the 15 that a header holds, an empty one, an odd length."""
+    root = live.fresh("arch_flat")
+    os.makedirs(root)
+    rnd = random.Random(7)
+    for name, content in (("one.o", b"object one\n"), ("two.o", rnd.randbytes(1001)), ("a_member_with_a_name_longer_than_fifteen.o", b"long name\n" * 30),
+                          ("empty.o", b""), ("all_bytes.bin", bytes(range(256)) * 3), ("x", b"1")):
+        write(os.path.join(root, name), content)
+    return root
+
+
+def archive_want(root):
+    """{path: (kind, mode, uid, gid, mtime, bytes or link target)} of a folder, from the file system itself: what an archive of it holds."""
+    out = {}
+    for a, ds, fs in os.walk(root):
+        for n in ds + fs:
+            path = os.path.join(a, n)
+            rel = os.path.relpath(path, root).replace(os.sep, "/")
+            st = os.lstat(path)
+            if os.path.islink(path):
+                out[rel] = ("l", st.st_mode & 0o7777, st.st_uid, st.st_gid, int(st.st_mtime), os.readlink(path).encode())
+            elif os.path.isdir(path):
+                out[rel] = ("d", st.st_mode & 0o7777, st.st_uid, st.st_gid, int(st.st_mtime), None)
+            else:
+                out[rel] = ("f", st.st_mode & 0o7777, st.st_uid, st.st_gid, int(st.st_mtime), read(path))
+    return out
+
+
+def archive_description(want, kind, fmt):
+    """What archive::describe() says of an archive that holds `want`."""
+    files = [v for v in want.values() if v[0] == "f"]
+    text = "%s %s archive (%s), %s" % ("an" if kind == "ar" else "a", kind, fmt, plural(len(files), "file", "files"))
+    dirs, links = sum(1 for v in want.values() if v[0] == "d"), sum(1 for v in want.values() if v[0] == "l")
+    if dirs:
+        text += ", " + plural(dirs, "directory", "directories")
+    if links:
+        text += ", " + plural(links, "link", "links")
+    return text + ", %s of data" % short_size(sum(len(v[5]) for v in files))
+
+
+def squeeze(wrappers, data):
+    """What the real programs make of `data`: the first of `wrappers` is the outermost stream, the last one holds the data. None when one fails."""
+    for codec in reversed(wrappers):
+        rc, out, err = tool(*CODEC_COMMAND[codec], data=data, timeout=240)
+        if not live.check(rc == 0 and len(out) > 0, "%s makes a stream" % CODEC_COMMAND[codec][0], err):
+            return None
+        data = out
+    return data
+
+
+def archive_pieces():
+    """-> the archives that go into the kernel: the real programs' work, each with the folder it was made of and what abr has to say of it."""
+    full = archive_source("arch_full", long_names=True, links=not WINE)
+    short = archive_source("arch_short", long_names=False, links=not WINE)
+    plain = archive_source("arch_plain", long_names=False, links=False)
+    flat = flat_source()
+    pieces = []
+
+    def add(label, kind, ext, fmt, raw, root, wrappers=(), stored=None, **flags):
+        if raw is None:
+            return
+        if stored is None:
+            stored = squeeze(list(wrappers), raw) if wrappers else raw
+        if stored is None:
+            return
+        want = archive_want(root)
+        pieces.append(types.SimpleNamespace(label=label, kind=kind, ext=ext, fmt=fmt, raw=raw, stored=stored, wrappers=list(wrappers), root=root, want=want,
+                                            meta=flags.get("meta", True), owners=flags.get("owners", False) and CAN_CHOWN, times=flags.get("times", False)))
+
+    def made(what, rc, out, err):
+        live.check(rc == 0 and len(out) > 512, "%s makes the archive" % what, err)
+        return out if rc == 0 and len(out) > 512 else None
+
+    def tar_of(fmt, root, *more, names=(".",)):
+        rc, out, err = tool("tar", "--format=" + fmt, "--sort=name", "--numeric-owner", *more, "-cf", "-", "-C", root, *names)
+        return made("tar --format=%s" % fmt, rc, out, err)
+
+    def zip_of(name, root, *flags):
+        path = live.fresh(name)
+        rc, _, err = tool("zip", "-r", "-y", "-q", *flags, path, ".", cwd=root)
+        if rc != 0:
+            print("note: zip %s does not work here, that piece is left out: %s" % (" ".join(flags), err.strip()[:120]))
+            return None
+        return made("zip %s" % " ".join(flags), 0, read(path), err)
+
+    top = lambda root: tuple(sorted(os.listdir(root)))  # noqa: E731
+    gnu = tar_of("gnu", full)
+    # ----------------------------------------------------------------------------------------------------------------------------- as they lie
+    add("tar, GNU format", "tar", "tar", "GNU tar", gnu, full, meta=True, owners=True, times=True)
+    add("tar, pax format", "tar", "tar", "pax", tar_of("posix", full, names=top(full)), full, owners=True, times=True)
+    add("tar, ustar format", "tar", "tar", "POSIX ustar", tar_of("ustar", short), short, owners=True, times=True)
+    add("tar, the old format", "tar", "tar", "old format", tar_of("v7", plain), plain, owners=True, times=True)
+    add("zip, deflate", "zip", "zip", "zip", zip_of("deflate.zip", full), full, times=True)
+    add("zip, stored", "zip", "zip", "zip", zip_of("stored.zip", short, "-0"), short, times=True)
+    add("zip, bzip2", "zip", "zip", "zip", zip_of("bzip2.zip", short, "-Z", "bzip2"), short, times=True)
+    add("zip64", "zip", "zip", "zip64", zip_of("zip64.zip", short, "-fz"), short, times=True)
+    if HAVE["7z"]:
+        path = live.fresh("lzma.zip")
+        rc, _, err = tool("7z", "a", "-tzip", "-mm=LZMA", "-bd", "-y", path, *top(plain), cwd=plain)
+        add("zip, LZMA (7z)", "zip", "zip", "zip", made("7z a -tzip -mm=LZMA", rc, read(path) if rc == 0 else b"", err), plain, meta=False)
+    else:
+        skip("a zip with LZMA members", "7z")
+    path = live.fresh("flat.a")
+    rc, _, err = tool("ar", "rcs", path, *top(flat), cwd=flat)
+    ar = made("ar rcs", rc, read(path) if rc == 0 else b"", err)
+    add("ar, GNU", "ar", "a", "GNU ar", ar, flat, meta=False)
+    # ------------------------------------------------------------------------------------------------------------------------- in streams
+    streams = (("xz", gnu, full, "tar in xz", "GNU tar"), ("gzip", tar_of("posix", short, names=top(short)), short, "tar in gzip", "pax"),
+               ("bzip2", tar_of("ustar", short), short, "tar in bzip2", "POSIX ustar"), ("zstd", gnu, full, "tar in zstd", "GNU tar"),
+               ("lz4", tar_of("gnu", plain), plain, "tar in lz4", "GNU tar"), ("lzo", tar_of("gnu", plain), plain, "tar in lzop", "GNU tar"))
+    for codec, raw, root, label, fmt in streams:
+        program = CODEC_COMMAND[codec][0]
+        if HAVE[program]:
+            add(label, "tar", "tar", fmt, raw, root, (codec,), owners=True, times=True)
+        else:
+            skip(label, program)
+    add("tar in gzip in xz", "tar", "tar", "GNU tar", gnu, full, ("xz", "gzip"), owners=True, times=True)
+    rc, out, err = tool("tar", "--format=gnu", "--sort=name", "--numeric-owner", "-J", "-cf", "-", "-C", short, ".")
+    if live.check(rc == 0 and out[:6] == b"\xfd7zXZ\x00", "tar -J makes an xz stream", err):
+        # the stream is the one tar made: it goes in as it is, and what comes out of it is the tar that tar compressed
+        rc, plain_tar, err = tool("xz", "-dc", data=out)
+        if live.check(rc == 0, "xz decompresses what tar -J made", err):
+            add("tar -J", "tar", "tar", "GNU tar", plain_tar, short, ("xz",), stored=out, owners=True, times=True)
+    add("zip in xz", "zip", "zip", "zip", zip_of("inner.zip", plain, "-9"), plain, ("xz",), times=True)
+    add("ar in gzip", "ar", "a", "GNU ar", ar, flat, ("gzip",), meta=False)
+    if HAVE["cpio"]:
+        names = "\n".join(sorted(os.path.relpath(os.path.join(a, n), plain) for a, ds, fs in os.walk(plain) for n in ds + fs)).encode() + b"\n"
+        rc, out, err = tool("cpio", "-o", "-H", "odc", "--quiet", cwd=plain, data=names)
+        add("cpio odc in xz", "cpio", "cpio", "odc", made("cpio -H odc", rc, out, err), plain, ("xz",), meta=False)
+    else:
+        skip("cpio (odc) in xz", "cpio")
+    return pieces
+
+
+def meta_entries(path):
+    """{path: (kind, mode, uid, gid, mtime)} of a .meta file (the lines `type mode uid gid mtime extras path`)."""
+    out = {}
+    for line in read(path).decode("utf-8", "replace").split("\n"):
+        m = META_LINE.match(line)
+        if m:
+            out[m.group(7)] = (m.group(1), int(m.group(2), 8), int(m.group(3)), int(m.group(4)), int(m.group(5)))
+    return out
+
+
+def check_archive_folder(label, folder, meta, p):
+    """The folder is what went into the archive: the names, the bytes of the files, where the links point; and, for what the archive keeps, the modes, the
+    owners and the times in the .meta."""
+    if not live.check(os.path.isdir(folder), "%s: the folder is written" % label, os.path.basename(folder)):
+        return
+    tree, want = tree_of(folder), p.want
+    names = set(tree)
+    live.check(names == set(want), "%s: the folder has the names that went into the archive" % label, sorted(names ^ set(want))[:6])
+    bad = []
+    for name, (kind, mode, uid, gid, mtime, content) in want.items():
+        got = tree.get(name, "missing")
+        if got == "missing":
+            continue
+        if kind == "d" and got is not None:
+            bad.append(name)
+        elif kind == "f" and got != content:
+            bad.append(name)
+        elif kind == "l" and got != "->" + content.decode():
+            bad.append(name)
+    live.check(not bad, "%s: the folder has the bytes and link targets that went in" % label, bad[:6])
+    if not p.meta or not live.check(os.path.isfile(meta), "%s: the .meta is written" % label, os.path.basename(meta)):
+        return
+    entries = meta_entries(meta)
+    live.check(set(entries) == set(want), "%s: the .meta has a line for every name" % label, sorted(set(entries) ^ set(want))[:6])
+    wrong = []
+    for name, (kind, mode, uid, gid, mtime, content) in want.items():
+        e = entries.get(name)
+        if e is None:
+            continue
+        if e[0] != kind or e[1] != mode or (p.owners and (e[2], e[3]) != (uid, gid)) or (p.times and e[4] != mtime):
+            wrong.append("%s: .meta %s, file system %s" % (name, e, (kind, oct(mode), uid, gid, mtime)))
+    live.check(not wrong, "%s: the .meta has the kind, the mode%s%s that the files had" % (label, ", the owner" if p.owners else "", " and the time" if p.times else ""), wrong[:3])
+
+
+def hard_link_count(root):
+    """How many names of a folder are a hard link to a file of the folder that has another name too (every name but one for each such file): what a tar
+    makes of them is a link entry, and the folder of abr has a copy of the file in its place."""
+    inodes = {}
+    for a, _, fs in os.walk(root):
+        for n in fs:
+            path = os.path.join(a, n)
+            st = os.lstat(path)
+            if st.st_nlink > 1 and not os.path.islink(path):
+                inodes[(st.st_dev, st.st_ino)] = inodes.get((st.st_dev, st.st_ino), 0) + 1
+    return sum(count - 1 for count in inodes.values())
+
+
+def check_piece(info, fs, p):
+    label = "archive in a kernel (%s)" % p.label
+    line = next((l for l in fs.split("\n") if l.startswith("  at %s, " % hex_(p.at))), None)
+    if not live.check(line is not None, "%s: summary.txt lists the file at %s" % (label, hex_(p.at)), fs[:600]):
+        return
+    suffix = "".join("_from_" + c for c in reversed(p.wrappers))
+    m = re.fullmatch(r"  at %s, (.+?): (.+) -> binaries/((\d\d)_%s_%x%s)\.%s" % (hex_(p.at), p.kind, p.at, re.escape(suffix), p.ext), line)
+    if not live.check(m is not None, "%s: the file is binaries/NN_%s_%x%s.%s" % (label, p.kind, p.at, suffix, p.ext), line):
+        return
+    base = m.group(3)
+    live.check(m.group(1) == size_text(len(p.stored)), "%s: summary.txt says how big the file in the kernel is" % label, "%s vs %s" % (m.group(1), size_text(len(p.stored))))
+    description = archive_description(p.want, p.kind, p.fmt)
+    if p.wrappers:
+        what = "%s stream of %d bytes that holds " % (p.wrappers[0], len(p.stored))
+        what += "".join("a %s stream that holds " % c for c in p.wrappers[1:]) + description + " (%d bytes)" % len(p.raw)
+    else:
+        what = description
+    live.check(m.group(2) == what, "%s: summary.txt says what it is" % label, "\n      got  %s\n      want %s" % (m.group(2), what))
+    live.check(read(os.path.join(info, "binaries", base + "." + p.ext)) == p.raw, "%s: binaries/%s.%s is the archive that went in" % (label, base, p.ext))
+    after = fs[fs.index(line) + len(line):].split("\n")
+    folder_line = "      as a folder: binaries/%s/ and binaries/%s.meta" % (base, base)
+    live.check(len(after) > 1 and after[1] == folder_line, "%s: summary.txt says that the folder is written too" % label, after[:3])
+    # what the folder does not have is said under the line, and a tar that holds a hard link is the one that has something to say
+    want_notes = []
+    hard = hard_link_count(p.root) if p.kind == "tar" else 0
+    if hard:
+        want_notes.append("1 hard link is a copy of the file it links to" if hard == 1 else "%d hard links are copies of the files they link to" % hard)
+    notes = []
+    for text in after[2:]:
+        if not text.startswith("      "):
+            break
+        notes.append(text.strip())
+    live.check(notes == want_notes, "%s: summary.txt says what the folder does not have, and nothing else" % label, "got %s, want %s" % (notes, want_notes))
+    check_archive_folder(label, os.path.join(info, "binaries", base), os.path.join(info, "binaries", base + ".meta"), p)
+
+
+def archive_lookalikes(label, bins):
+    """No file of binaries/ that is called .bin is an archive: Python's tarfile and zipfile read what abr did not take for one, and the magic of ar and
+    cpio is not at the start of it."""
+    count = 0
+    for f in sorted(os.listdir(bins)):
+        path = os.path.join(bins, f)
+        if not (f.endswith(".bin") and os.path.isfile(path)):
+            continue
+        count += 1
+        head = read(path)[:8]
+        kind = "a tar" if tarfile.is_tarfile(path) else "a zip" if zipfile.is_zipfile(path) else "an ar" if head == b"!<arch>\n" else "a cpio" if head[:6] in (b"070701", b"070702", b"070707") else None
+        live.check(kind is None, "%s: binaries/%s is not %s archive" % (label, f, kind), "its extension should say what it is")
+    return count
+
+
+def archives_in_kernels():
+    missing = [t for t in ("tar", "zip", "ar", "xz", "gzip") if not HAVE[t]]
+    if missing:
+        skip("archives in kernels", ", ".join(missing))
+        return
+    pieces = archive_pieces()
+    if not live.check(len(pieces) >= 12, "archives in kernels: the programs made the archives (%d)" % len(pieces), [p.label for p in pieces]):
+        return
+    at = 0x1000
+    for p in pieces:
+        p.at = at
+        at = (at + len(p.stored) + 0x1000 + 0xfff) & ~0xfff
+    k = Built(at)
+    k.put("header", 0, arm64_header(at))
+    for p in pieces:
+        k.put(p.label, p.at, p.stored)
+    kernel = k.bytes()
+    image = live.path("archives.img")
+    write(image, fx.boot_v012(0, kernel, fx.gz(fx.blob(2000)), cmdline="console=ttyS0"))
+    out = live.fresh("archives_out")
+    text = unpack(image, out)
+    info = os.path.join(out, "kernel_info")
+    live.check(os.path.isdir(info), "archives in a kernel: kernel_info/ is written", text[-300:])
+    s = summary_of(info)
+    fs = section(s, "FILES INSIDE THE KERNEL")
+    live.check(len(re.findall(r"^  at 0x", fs, re.M)) == len(pieces), "archives in a kernel: the files inside the kernel are the %d archives and nothing else" % len(pieces), fs[:600])
+    for p in pieces:
+        check_piece(info, fs, p)
+    bins = os.path.join(info, "binaries")
+    live.check(archive_lookalikes("archives in a kernel", bins) == 0, "archives in a kernel: nothing of binaries/ is a .bin that is an archive")
+    pack_same(out, image, "boot image with archives in its kernel")
+    # the threads change nothing
+    outs = {}
+    for n in ("1", "8"):
+        outs[n] = live.fresh("archives_threads_" + n)
+        unpack(image, outs[n], env={"ABR_THREADS": n})
+    a, b = tree_of(os.path.join(outs["1"], "kernel_info")), tree_of(os.path.join(outs["8"], "kernel_info"))
+    live.check(a == b, "archives in a kernel: ABR_THREADS=8 writes the same kernel_info/ as ABR_THREADS=1", sorted(x for x in set(a) | set(b) if a.get(x) != b.get(x))[:6])
+    # unpacked again over the folder: what was there is replaced
+    unpack(image, out)
+    live.check(tree_of(info) == a, "archives in a kernel: unpack again writes the same folders")
+    print("note: %d archives in a kernel (%s)" % (len(pieces), ", ".join(p.label for p in pieces)))
+
 
 
 def fit_two_kernels(plain, kernel, ramdisk):
@@ -1063,6 +1428,37 @@ def parse_symbols(path):
     return syms
 
 
+def judge_real_archive(label, bins, f):
+    """An archive that abr took out of a real kernel is read by the real program too, and the folder has the names that the program lists (what abr left
+    out is said in summary.txt; the folder never has a name that the program does not list)."""
+    path = os.path.join(bins, f)
+    listing = None
+    if f.endswith(".tar") and HAVE["tar"]:
+        rc, out, err = tool("tar", "-tf", path)
+        listing = out.decode("utf-8", "replace").split("\n") if rc == 0 else None
+        live.check(rc == 0, "%s: tar lists binaries/%s" % (label, f), err)
+    elif f.endswith(".zip") and HAVE["7z"]:
+        rc, out, err = tool("7z", "l", "-slt", "-ba", path)
+        listing = [l[len("Path = "):] for l in out.decode("utf-8", "replace").split("\n") if l.startswith("Path = ")] if rc == 0 else None
+        live.check(rc == 0, "%s: 7z lists binaries/%s" % (label, f), err)
+    elif f.endswith(".a") and HAVE["ar"]:
+        rc, out, err = tool("ar", "t", path)
+        listing = out.decode("utf-8", "replace").split("\n") if rc == 0 else None
+        live.check(rc == 0, "%s: ar lists binaries/%s" % (label, f), err)
+    folder = os.path.join(bins, f.rsplit(".", 1)[0])
+    if listing is not None and os.path.isdir(folder):
+        listed = set()
+        for name in listing:
+            name = name.strip("/").replace("\\", "/")
+            while name.startswith("./"):
+                name = name[2:]
+            if name and name != ".":
+                parts = name.split("/")
+                listed.update("/".join(parts[:i + 1]) for i in range(len(parts)))
+        extra = sorted(set(tree_of(folder)) - listed)
+        live.check(not extra, "%s: the folder of binaries/%s has only names that the program lists" % (label, f), extra[:6])
+
+
 def real_kernels():
     """The kernels of the real images are judged by themselves: the symbol table and the strings are two views of one file. For a kernel whose table has
     `linux_banner`, the address of that symbol minus the offset at which abr found the banner is the address of the file's first byte; at the address of
@@ -1151,8 +1547,10 @@ def real_kernels():
         # embedded files: readelf and dtc judge them
         bins = os.path.join(info, "binaries")
         if os.path.isdir(bins):
+            archive_lookalikes("real %s" % name, bins)
             for f in sorted(os.listdir(bins)):
                 p = os.path.join(bins, f)
+                judge_real_archive("real %s" % name, bins, f)
                 if f.endswith(".elf") and HAVE["readelf"]:
                     rc, _, err = tool("readelf", "-h", p)
                     live.check(rc == 0, "real %s: readelf reads binaries/%s" % (name, f), err)

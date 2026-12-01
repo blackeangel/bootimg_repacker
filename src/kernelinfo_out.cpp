@@ -6,6 +6,8 @@
 #include <fstream>
 #include <sstream>
 
+#include "abr/archive.hpp"
+#include "abr/cpio.hpp"
 #include "abr/kernelinfo.hpp"
 #include "abr/ramdisk_tree.hpp"
 
@@ -84,18 +86,28 @@ std::string certificate_file(size_t i, const Certificate& c) {
     return "certs/" + two(i) + "-" + s;
 }
 
+// binaries/NN_kind_offset[_from_codec...]: the streams the data came out of, the one it came out of last first ("tar_from_gzip_from_xz": a tar that is
+// in a gzip stream that is in an xz stream).
 std::string embedded_file(size_t i, const Embedded& e) {
     std::string name = "binaries/" + two(i) + "_" + e.kind + "_" + hex_bare(e.offset);
+    for (size_t k = e.inner.size(); k-- > 0;) name += "_from_" + std::string(codec_name(e.inner[k]));
     if (e.codec != Codec::NONE) name += "_from_" + std::string(codec_name(e.codec));
     return name;
 }
 
 std::string embedded_extension(const Embedded& e) {
+    if (!e.extension.empty()) return e.extension;
     if (e.kind == "elf") return "elf";
     if (e.kind == "dtb") return "dtb";
     if (e.kind == "text") return "txt";
     return "bin";
 }
+
+// What became of the folder of an archive of binaries/ (which is made when the file is written).
+struct Folder {
+    bool made = true;
+    std::string reason;  // when not made
+};
 
 }  // namespace
 
@@ -129,7 +141,9 @@ std::string readme() {
       << "  payload.bin     the kernel inside a zImage or a bzImage (they keep it compressed)\n"
       << "  initramfs.cpio  the initramfs linked into the kernel, and initramfs/ + initramfs.meta: the same as a folder\n"
       << "  certs/          the certificates and keys the kernel holds (.der or .pem) and what they are (.txt)\n"
-      << "  binaries/       the other files that lie inside the kernel: device trees (.dtb and .dts), ELF files, compressed streams (decompressed)\n\n"
+      << "  binaries/       the other files that lie inside the kernel: device trees (.dtb and .dts), ELF files, compressed streams (decompressed), archives.\n"
+      << "                  A file has the extension that its content says (a stream that turns out to be a tar is .tar, not .bin). An archive that abr reads\n"
+      << "                  (tar, zip, ar, cpio) is also a folder with a .meta, as the initramfs is: what it holds, with the owner, the mode and the time\n\n"
       << "abr unpacks again over this folder: it is replaced (only a folder that begins with this text is, never one that is somebody's).\n"
       << "`abr unpack --no-kernel-info` leaves it out.\n";
     return o.str();
@@ -143,7 +157,11 @@ bool is_ours(const fs::path& dir) {
     return line == kReadmeFirstLine;
 }
 
-std::string summary(const Report& r) {
+namespace {
+
+// The text of summary.txt. `folders` says what became of the folders of the archives of binaries/ (write() knows, after it has made them); without it
+// they are taken as made, which is what summary() says.
+std::string render_summary(const Report& r, const std::vector<Folder>* folders) {
     std::ostringstream o;
     o << kReadmeFirstLine << "\n";
     o << "(offsets are those of " << (r.payload ? "payload.bin, the kernel inside the image" : "the kernel file") << ")\n\n";
@@ -244,13 +262,24 @@ std::string summary(const Report& r) {
     } else {
         for (size_t i = 0; i < r.embedded.size(); ++i) {
             const Embedded& e = r.embedded[i];
-            o << "  at " << hex(e.offset) << ", " << bytes_text(e.stored) << ": " << e.what << " -> " << embedded_file(i, e) << "." << embedded_extension(e) << "\n";
+            const std::string base = embedded_file(i, e);
+            o << "  at " << hex(e.offset) << ", " << bytes_text(e.stored) << ": " << e.what << " -> " << base << "." << embedded_extension(e) << "\n";
+            if (e.archive) {
+                const Folder* f = folders && i < folders->size() ? &(*folders)[i] : nullptr;
+                if (f && !f->made) o << "      as a folder: not made (" << f->reason << ")\n";
+                else o << "      as a folder: " << base << "/ and " << base << ".meta\n";
+            }
+            for (const std::string& note : e.notes) o << "      " << note << "\n";
         }
     }
 
     if (r.tail) o << "\nBEHIND THE END OF THE IMAGE\n  at " << hex(r.tail->offset) << ": " << bytes_text(r.tail->size) << ", " << r.tail->what << "\n";
     return o.str();
 }
+
+}  // namespace
+
+std::string summary(const Report& r) { return render_summary(r, nullptr); }
 
 std::string one_line(const Report& r) {
     std::string s;
@@ -279,7 +308,7 @@ std::vector<std::string> write(const Report& r, const fs::path& dir) {
     const auto put_bytes = [&](const std::string& name, const Bytes& b) { put(name, b.data(), b.size()); };
 
     put_text("README.txt", readme());
-    put_text("summary.txt", summary(r));
+    written.push_back("summary.txt");  // it has its place in the list; the file is written last, when it is known which folders could be made
     if (r.config) put_text("config", r.config->text);
     if (r.kallsyms) put_text("kallsyms.txt", kallsyms::format(*r.kallsyms));
     if (r.payload) put_bytes("payload.bin", r.payload->plain);
@@ -303,12 +332,37 @@ std::vector<std::string> write(const Report& r, const fs::path& dir) {
         else put_bytes(base + ".der", c.der);
         put_text(base + ".txt", "offset " + hex(c.offset) + ", " + std::to_string(c.size) + " bytes\n" + c.describe());
     }
+    std::vector<Folder> folders(r.embedded.size());
     for (size_t i = 0; i < r.embedded.size(); ++i) {
         const Embedded& e = r.embedded[i];
         const std::string base = embedded_file(i, e);
         put_bytes(base + "." + embedded_extension(e), e.data);
         if (!e.text.empty()) put_text(base + ".dts", e.text);
+        if (!e.archive) continue;
+        // An archive is read again here (the report keeps its bytes, not a second copy of everything in it) and written as a folder, by the writer
+        // that the ramdisk has: the entries of any archive are made into those of a cpio archive, and that is what the writer takes.
+        Folder& folder = folders[i];
+        try {
+            std::string error;
+            const auto opened = archive::open(e.data, error);
+            if (!opened) {
+                folder = {false, error};
+            } else {
+                const fs::path where = dir / "binaries";
+                const RamdiskTree t = extract_ramdisk_tree(cpio::write(opened->tree), where, fs::path(base).filename().string());
+                if (t.created) {
+                    written.push_back(base + "/");
+                    written.push_back(base + ".meta");
+                } else {
+                    folder = {false, t.reason};
+                }
+            }
+        } catch (const std::exception& ex) {
+            folder = {false, ex.what()};
+        }
     }
+    const std::string text = render_summary(r, &folders);
+    write_file(dir / "summary.txt", reinterpret_cast<const uint8_t*>(text.data()), text.size());
     return written;
 }
 
