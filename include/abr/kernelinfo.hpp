@@ -166,6 +166,10 @@ struct Report {
 // Everything that can be learned from `kernel`. Never throws. The searches run on several threads.
 Report analyze(const Bytes& kernel);
 
+// Only the build configuration (the IKCFG_ST ... IKCFG_ED gzip stream) of a flat kernel: for what needs the configuration and not the rest of the report
+// (root detection, when the report has not been made). Never throws.
+std::optional<Config> read_config(const Bytes& kernel);
+
 // summary.txt: the report as text.
 std::string summary(const Report& report);
 

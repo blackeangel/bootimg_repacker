@@ -2266,6 +2266,25 @@ void test_noise() {
 
 }  // namespace
 
+// For the tests of other parts that need a kernel whose symbol table has names of their choice (rootinfo_test.cpp): a table of `n` ordinary symbols
+// with the names in `extra` behind them (at addresses that go on), in the layout that most kernels of today have, with noise round it.
+Bytes kinfo_kernel_with_symbols(const std::vector<std::string>& extra, uint64_t seed, size_t n) {
+    std::mt19937_64 rng(seed);
+    const Spec s;
+    std::vector<Sym> syms = make_symbols(rng, n, s);
+    uint64_t addr = syms.empty() ? 0xffffff8008080000ull : syms.back().addr;
+    for (const std::string& name : extra) {
+        addr += 0x100;
+        Sym x;
+        x.addr = addr;
+        x.type = 't';
+        x.name = name;
+        syms.push_back(std::move(x));
+    }
+    const Placed p = write_table(syms, s, 0x1000);
+    return image_of(p, rng);
+}
+
 int run_kinfo_tests() {
     const Full full = make_full();
     test_threads(full);  // first: it changes the number of threads, which is only safe when no work is running

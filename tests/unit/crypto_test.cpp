@@ -228,6 +228,7 @@ int run_qcdt_tests();  // qcdt_test.cpp
 int run_aml_tests();  // aml_test.cpp
 int run_kinfo_tests();  // kernelinfo_test.cpp
 int run_archive_tests();  // archive_test.cpp
+int run_root_tests();  // rootinfo_test.cpp
 int run_codec_tool(int argc, char** argv);  // compression_test.cpp
 
 int main(int argc, char** argv) {
@@ -261,6 +262,7 @@ int main(int argc, char** argv) {
         if (cmd == "aml") return run_aml_tests();
         if (cmd == "kinfo") return run_kinfo_tests();
         if (cmd == "archive") return run_archive_tests();
+        if (cmd == "root") return run_root_tests();
         if (cmd == "png-decode" || cmd == "png-encode") return run_png_tool(argc, argv);
         if (cmd == "codec-compress" || cmd == "codec-decompress" || cmd == "codec-level" || cmd == "codec-detect") return run_codec_tool(argc, argv);
         if (cmd == "fit") return run_fit_tests();

@@ -1037,6 +1037,14 @@ const char* kind_name(Kind kind) {
     return "kernel";
 }
 
+std::optional<Config> read_config(const Bytes& kernel) {
+    try {
+        return find_config(kernel);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 Report analyze(const Bytes& kernel) {
     Report r;
     r.size = kernel.size();

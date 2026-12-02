@@ -1618,7 +1618,7 @@ fi
 # The other groups of unit tests: device trees (fdt), a device tree in the folder of an unpack (dtfile), what a kernel holds besides the kernel (kernel), the filter that makes output safe for a terminal (console), the readers of AVB keys
 # (avbkeys), the tables of the layout (layout), compression levels (levels), PNG (png), the MediaTek containers (mtkimg) and the preloader
 # (mtkgfh), the Qualcomm secure boot images (mbn), the picture partitions (splash), the device tree tables (qcdt), Amlogic's (aml), what a kernel says about itself (kinfo), the archives and file types that it finds (archive) and FIT (fit).
-for unit_group in fdt dtfile kernel console avbkeys layout levels png mtkimg mtkgfh mbn splash qcdt aml kinfo archive fit; do
+for unit_group in fdt dtfile kernel console avbkeys layout levels png mtkimg mtkgfh mbn splash qcdt aml kinfo archive root fit; do
     if [ -x "$UNIT" ]; then
         if out=$("$UNIT" "$unit_group" 2>&1); then
             pass "unit tests of the group $unit_group ($(tail -n 1 <<<"$out"))"
