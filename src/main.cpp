@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <mutex>
@@ -67,6 +68,7 @@
 #include "abr/progress.hpp"
 #include "abr/qcdt.hpp"
 #include "abr/ramdisk_tree.hpp"
+#include "abr/rootinfo.hpp"
 #include "abr/sha.hpp"
 #include "abr/splash.hpp"
 #include "abr/textquote.hpp"
@@ -659,6 +661,11 @@ void record_component(Manifest& m, const std::string& prefix, const std::string&
 // here is a note, never an error of the unpack. `unpack --no-kernel-info` clears this.
 bool g_kernel_info = true;
 
+// root_info.txt (abr/rootinfo.hpp): is the image patched by Magisk, KernelSU or APatch, and by what. What an unpack finds in the ramdisks and the kernels of the image
+// is collected in g_root as they are saved, and told once, when the unpack is over (save_root_info). It is information only, as kernel_info/ is: pack never reads it,
+// and a failure here is a note, never an error of the unpack. There is no switch for it: the look is part of every unpack and of `info`.
+rootinfo::Report g_root;
+
 // What the field of the image that held the kernel was, for the first lines of kernel_info/summary.txt.
 std::vector<std::string> kernel_container_lines(const DecodedComponent& k, const Bytes& raw) {
     std::vector<std::string> out;
@@ -689,6 +696,26 @@ KernelForInfo kernel_for_info(const DecodedComponent& k, const Bytes& raw) {
 // The folder of the n-th kernel of an image: kernel_info, kernel_info_2, ...
 std::string kernel_info_folder(size_t n) { return n == 0 ? "kernel_info" : "kernel_info_" + std::to_string(n + 1); }
 
+// Root detection on the kernels of an image (abr/rootinfo.hpp), whether or not kernel_info/ is made. `analysed` holds the reports that the folders were made of.
+void check_kernels_for_root(const std::vector<KernelForInfo>& kernels, const std::vector<std::optional<kernelinfo::Report>>& analysed) {
+    uint64_t work = 0;
+    for (const KernelForInfo& k : kernels)
+        if (k.plain) work += k.plain->size();
+    if (work == 0) return;
+    progress::enter("root", work);
+    for (size_t n = 0; n < kernels.size(); ++n) {
+        if (!kernels[n].plain) continue;
+        const std::string label = n == 0 ? "kernel" : "kernel " + std::to_string(n + 1);
+        const progress::Activity doing(label);
+        rootinfo::KernelInput in;
+        in.label = label;
+        in.bytes = kernels[n].plain;
+        if (analysed[n]) in.report = &*analysed[n];
+        rootinfo::check_kernel(g_root, in);  // (never throws)
+        progress::advance(kernels[n].plain->size());
+    }
+}
+
 void save_kernel_info(const fs::path& dir, const std::vector<KernelForInfo>& kernels) {
     std::error_code ec;
     // What an earlier unpack wrote is replaced (all of it, whatever the number of kernels was); a folder of that name that abr did not
@@ -703,27 +730,76 @@ void save_kernel_info(const fs::path& dir, const std::vector<KernelForInfo>& ker
         if (kernelinfo::is_ours(e.path())) fs::remove_all(e.path(), ec);
         else theirs.insert(name);
     }
-    if (!g_kernel_info) return;
-    for (size_t n = 0; n < kernels.size(); ++n) {
-        if (!kernels[n].plain) continue;
-        const std::string folder = kernel_info_folder(n);
-        if (theirs.count(folder)) {
-            note(folder + " is there already and was not made by abr: the information about the kernel is not written");
-            continue;
+    // (the report that a kernel's folder is made of is what root detection looks in as well, when there is one: the symbols and the configuration are found once)
+    std::vector<std::optional<kernelinfo::Report>> analysed(kernels.size());
+    if (g_kernel_info) {
+        for (size_t n = 0; n < kernels.size(); ++n) {
+            if (!kernels[n].plain) continue;
+            const std::string folder = kernel_info_folder(n);
+            if (theirs.count(folder)) {
+                note(folder + " is there already and was not made by abr: the information about the kernel is not written");
+                continue;
+            }
+            const fs::path where = dir / folder;
+            progress::enter("kernel_info", kernels[n].plain->size());
+            const progress::Activity doing(folder + "/");
+            try {
+                kernelinfo::Report r = kernelinfo::analyze(*kernels[n].plain);
+                r.container = kernels[n].container;
+                analysed[n] = std::move(r);
+                kernelinfo::write(*analysed[n], where);
+                std::cout << folder << ": " << kernelinfo::one_line(*analysed[n]) << " -> " << where.generic_string() << "/\n";
+            } catch (const std::exception& e) {
+                fs::remove_all(where, ec);
+                note(std::string("the information about the kernel could not be written: ") + e.what());
+            }
+            progress::advance(kernels[n].plain->size());
         }
-        const fs::path where = dir / folder;
-        progress::enter("kernel_info", kernels[n].plain->size());
-        const progress::Activity doing(folder + "/");
-        try {
-            kernelinfo::Report r = kernelinfo::analyze(*kernels[n].plain);
-            r.container = kernels[n].container;
-            kernelinfo::write(r, where);
-            std::cout << folder << ": " << kernelinfo::one_line(r) << " -> " << where.generic_string() << "/\n";
-        } catch (const std::exception& e) {
-            fs::remove_all(where, ec);
-            note(std::string("the information about the kernel could not be written: ") + e.what());
+    }
+    check_kernels_for_root(kernels, analysed);
+}
+
+// The end of an unpack: the line about root, and root_info.txt where there is something to tell (abr/rootinfo.hpp). An earlier file of abr's own is replaced, or removed when
+// it no longer applies; a file of that name that abr did not write is somebody's, and is not touched. Never throws.
+void save_root_info(const fs::path& dir) {
+    try {
+        std::error_code ec;
+        const fs::path file = dir / "root_info.txt";
+        bool theirs = false;
+        if (fs::exists(fs::symlink_status(file, ec))) {
+            std::string head(256, '\0');
+            if (fs::is_regular_file(fs::symlink_status(file, ec))) {
+                std::ifstream in(file, std::ios::binary);
+                if (in) {
+                    in.read(head.data(), static_cast<std::streamsize>(head.size()));
+                    head.resize(static_cast<size_t>(in.gcount()));
+                } else {
+                    head.clear();
+                }
+            } else {
+                head.clear();
+            }
+            if (rootinfo::is_ours(head)) fs::remove(file, ec);
+            else theirs = true;
         }
-        progress::advance(kernels[n].plain->size());
+        if (!g_root.looked()) return;  // (no kernel and no ramdisk in this image: there was nothing to look at)
+        std::string line = "root: " + rootinfo::one_line(g_root);
+        if (!g_root.findings.empty() || !g_root.notes.empty()) {
+            if (theirs) {
+                note("root_info.txt is there already and was not made by abr: what was found about root is not written to it");
+            } else {
+                try {
+                    const std::string text = rootinfo::summary(g_root);
+                    write_file(file, Bytes(text.begin(), text.end()));
+                    line += " -> " + file.generic_string();
+                } catch (const std::exception& e) {
+                    note(std::string("root_info.txt could not be written: ") + e.what());
+                }
+            }
+        }
+        std::cout << line << "\n";
+    } catch (const std::exception& e) {
+        note(std::string("the information about root could not be written: ") + e.what());
     }
 }
 
@@ -769,6 +845,7 @@ void save_ramdisk_trees(Manifest& m, const fs::path& dir, const std::vector<Tree
 
     std::vector<RamdiskTree> results(todo.size());
     std::vector<std::string> failures(todo.size());
+    std::vector<rootinfo::Report> roots(todo.size());  // (root detection, abr/rootinfo.hpp: what each ramdisk holds, put together in the order of the jobs below)
     uint64_t work = 0;
     for (const TreeJob* j : todo) work += j->decoded->plain.size();
     progress::enter("tree", work);
@@ -780,8 +857,11 @@ void save_ramdisk_trees(Manifest& m, const fs::path& dir, const std::vector<Tree
         } catch (const std::exception& e) {
             failures[k] = e.what();
         }
+        // (the same bytes whether or not the directory could be written; never throws)
+        rootinfo::check_ramdisk(roots[k], j.prefix, j.decoded->plain);
         progress::advance(j.decoded->plain.size());
     });
+    for (rootinfo::Report& r : roots) rootinfo::combine(g_root, std::move(r));
 
     for (size_t k = 0; k < todo.size(); ++k) {
         const TreeJob& j = *todo[k];
@@ -5826,6 +5906,51 @@ void annotate_streams(layout::Layout& l, const Bytes& image) {
     });
 }
 
+// What `info` looks at for root: a kernel or a ramdisk as the image holds it (compressed, maybe), and what it is called.
+struct RootPart {
+    std::string label;
+    const Bytes* raw = nullptr;
+    bool kernel = false;
+};
+
+// `info`: is the image rooted -- patched by Magisk, KernelSU or APatch (abr/rootinfo.hpp)? The kernel and the ramdisks are decompressed (on all the threads there
+// are) and looked at as `unpack` looks at them, so it takes a moment longer than the rest of `info`. The line is the one `unpack` says, and under it what it rests
+// on. It never fails `info`.
+void print_root_info(const std::vector<RootPart>& parts) {
+    try {
+        std::vector<rootinfo::Report> reports(parts.size());
+        par::for_each(parts.size(), [&](size_t i) {
+            const RootPart& part = parts[i];
+            try {
+                if (part.raw->empty()) return;
+                const DecodedComponent d = decode_component(*part.raw, part.label, true, part.kernel);
+                if (part.kernel) {
+                    rootinfo::KernelInput in;
+                    in.label = part.label;
+                    in.bytes = &d.plain;
+                    rootinfo::check_kernel(reports[i], in);
+                } else {
+                    rootinfo::check_ramdisk(reports[i], part.label, d.plain);
+                }
+            } catch (const std::exception& e) {
+                reports[i].notes.push_back(part.label + ": could not be looked at (" + e.what() + ")");
+            }
+        });
+        rootinfo::Report all;
+        for (rootinfo::Report& r : reports) rootinfo::combine(all, std::move(r));
+        if (!all.looked() && all.notes.empty()) return;  // (neither a kernel nor a ramdisk in the image)
+        if (!all.looked()) {
+            std::cout << "root:           not looked at\n";
+            for (const std::string& n : all.notes) std::cout << "  note: " << n << "\n";
+            return;
+        }
+        std::cout << "root:           " << rootinfo::one_line(all) << "\n";
+        for (const std::string& line : rootinfo::detail_lines(all)) std::cout << "  " << line << "\n";
+    } catch (const std::exception& e) {
+        std::cout << "root:           not looked at (" << e.what() << ")\n";
+    }
+}
+
 void print_info(const fs::path& path) {
     Bytes raw = read_file(path);
     Wrappers wrap;
@@ -5934,6 +6059,7 @@ void print_info(const fs::path& path) {
                 std::cout << "id scheme:      " << id_scheme_name(img.id_scheme) << "\n";
             if (const std::string t = padding_text(img.section_padding, BootImage::kSectionNames); !t.empty())
                 std::cout << "section padding: " << t << " (bytes that are not zero behind the end of a component, kept)\n";
+            print_root_info({{"kernel", &img.kernel, true}, {"ramdisk", &img.ramdisk, false}});
             Envelope env = Envelope::capture(host, off, img.consumed);
             print_envelope_info(env);
             print_avb1_info(env, host, off, img.consumed);
@@ -5963,6 +6089,12 @@ void print_info(const fs::path& path) {
             }
             if (const std::string t = padding_text(img.section_padding, VendorBootImage::kSectionNames); !t.empty())
                 std::cout << "section padding: " << t << " (bytes that are not zero behind the end of a section, kept)\n";
+            {
+                std::vector<RootPart> root_parts;
+                for (size_t i = 0; i < img.ramdisk_fragments.size(); ++i)
+                    root_parts.push_back({"ramdisk" + std::to_string(i), &img.ramdisk_fragments[i].data, false});
+                print_root_info(root_parts);
+            }
             print_envelope_info(Envelope::capture(host, off, img.consumed));
             print_avb_footer_info(footer, host);
             break;
@@ -6427,7 +6559,7 @@ void self_check(const fs::path& outdir, const Bytes& original, const char* what 
 }
 
 void do_unpack(const fs::path& in, const fs::path& outdir) {
-    const progress::Scope progress_scope("unpack", {{"read", 1}, {"decode", 6}, {"tree", 2}, {"dts", 2}, {"kernel_info", 2}, {"verify", 5}});
+    const progress::Scope progress_scope("unpack", {{"read", 1}, {"decode", 6}, {"tree", 2}, {"dts", 2}, {"kernel_info", 2}, {"root", 1}, {"verify", 5}});
     progress::enter("read", 1);
     Bytes data = read_file(in);
     progress::advance(1);
@@ -6443,6 +6575,7 @@ void do_unpack(const fs::path& in, const fs::path& outdir) {
     // image, say); one that was there before is not touched.
     const bool made_outdir = !fs::exists(outdir);
     fs::create_directories(outdir);
+    g_root = rootinfo::Report{};  // (what this unpack finds about root: see save_root_info)
     try {
         switch (f) {
             case Fmt::BOOT: unpack_boot(payload, outdir); break;
@@ -6512,6 +6645,7 @@ void do_unpack(const fs::path& in, const fs::path& outdir) {
             m.save(outdir / "manifest.txt",
                    "abr manifest (" + what + ") -- edit then `abr pack -i " + outdir.string() + " -o out.img`");
         }
+        save_root_info(outdir);
     } catch (...) {
         if (made_outdir) {
             std::error_code ec;
@@ -6742,6 +6876,11 @@ void usage(std::ostream& os, int columns) {
               "about itself is written to the folder kernel_info/ -- its symbol table (kallsyms.txt), build configuration (config), initramfs, "
               "certificates and keys, the files linked into it, the version and the build, all told in summary.txt. That folder is "
               "information only: pack never reads it. `unpack --no-kernel-info` leaves it out.");
+    os << "\n";
+    paragraph("Whether the image is rooted -- patched by Magisk, KernelSU or APatch -- is looked for in its ramdisks and kernels by what each of the three "
+              "leaves there (not by a name that happens to be somewhere), told on a line of unpack and of info, and written to root_info.txt when something is "
+              "found: what it rests on, the settings of the patch, what a module was built for. A version is told only when the image holds it as a field "
+              "(APatch), and the super key of APatch is never shown. It is information only: pack never reads it.");
     os << "\n";
     paragraph("A folder of device trees (files that end in .dtb) and no manifest.txt is packed as a Qualcomm device tree table (QCDT, what "
               "dtbTool makes); a manifest.txt of `type=qcdt` with `page_size=` and `table_version=` (1, 2 or 3) says how.");

@@ -838,22 +838,29 @@ void check_ramdisk(Report& report, const std::string& label, const Bytes& ramdis
 void check_kernel(Report& report, const KernelInput& in) {
     try {
         if (!in.bytes || in.bytes->empty()) return;
-        // A zImage or a bzImage keeps the kernel compressed: the kernel that kernelinfo unpacked from it is what is looked at.
-        const Bytes& image = (in.report && in.report->payload) ? in.report->payload->plain : *in.bytes;
+        // A zImage or a bzImage keeps the kernel compressed: the kernel inside it is what is looked at (the one that kernelinfo unpacked from it, or
+        // that is unpacked here when the caller has no report).
+        const Bytes* flat = in.bytes;
+        std::optional<kernelinfo::Payload> own_payload;
         std::optional<kallsyms::Table> own_symbols;
         std::optional<kernelinfo::Config> own_config;
         const kallsyms::Table* symbols = nullptr;
         const kernelinfo::Config* config = nullptr;
         if (in.report) {
+            if (in.report->payload) flat = &in.report->payload->plain;
             if (in.report->kallsyms) symbols = &*in.report->kallsyms;
             if (in.report->config) config = &*in.report->config;
         } else {
-            own_symbols = kallsyms::find(image);
-            own_config = kernelinfo::read_config(image);
+            own_payload = kernelinfo::read_payload(*in.bytes);
+            if (own_payload) flat = &own_payload->plain;
+            own_symbols = kallsyms::find(*flat);
+            own_config = kernelinfo::read_config(*flat);
             if (own_symbols) symbols = &*own_symbols;
             if (own_config) config = &*own_config;
         }
+        const Bytes& image = *flat;
         std::string what = size_text(image.size());
+        if (flat != in.bytes) what += " (the kernel inside the image)";
         if (symbols) what += ", " + plural(symbols->symbols.size(), "symbol", "symbols");
         if (config) what += ", the build configuration";
         report.checked.push_back({in.label, what});
@@ -864,6 +871,13 @@ void check_kernel(Report& report, const KernelInput& in) {
     } catch (const std::exception& e) {
         report.notes.push_back(in.label + ": could not be looked at (" + e.what() + ")");
     }
+}
+
+void combine(Report& into, Report&& from) {
+    for (Finding& f : from.findings) merge(into, std::move(f));
+    for (Field& c : from.checked) into.checked.push_back(std::move(c));
+    for (std::string& n : from.notes) into.notes.push_back(std::move(n));
+    from = Report{};
 }
 
 namespace {

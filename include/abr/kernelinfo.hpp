@@ -170,6 +170,10 @@ Report analyze(const Bytes& kernel);
 // (root detection, when the report has not been made). Never throws.
 std::optional<Config> read_config(const Bytes& kernel);
 
+// Only the kernel inside a zImage or a bzImage (what Report::payload holds, decompressed), for what needs the flat kernel and not the rest of the report. Empty for
+// a kernel that is not kept compressed in such an image. Never throws.
+std::optional<Payload> read_payload(const Bytes& kernel);
+
 // summary.txt: the report as text.
 std::string summary(const Report& report);
 

@@ -118,6 +118,11 @@ void check_ramdisk(Report& report, const std::string& label, const Bytes& ramdis
 // Looks at a kernel and adds what it finds to `report`.
 void check_kernel(Report& report, const KernelInput& kernel);
 
+// Adds everything `from` holds to `into`: what was found in one place together with what was found in another (the findings of one solution become one
+// finding, in the order of `into`). For the looks that run on several threads, each into a report of its own, put together in a fixed order afterwards.
+// `from` is left empty.
+void combine(Report& into, Report&& from);
+
 // The file root_info.txt: all of the report as text. Its first line is what is_ours() looks for.
 std::string summary(const Report& report);
 

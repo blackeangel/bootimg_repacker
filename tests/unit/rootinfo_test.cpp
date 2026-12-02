@@ -1378,6 +1378,39 @@ void test_magisk_kernel() {
     EXPECT(kernel_report(with_string(k, 100, std::string_view("proca_magisl\0", 13))).findings.empty());
 }
 
+// A zImage keeps its kernel compressed behind a stub: what is looked at is the kernel inside, with the report that kernelinfo made of it and without.
+void test_zimage() {
+    const Bytes flat = with_string(Bytes(70000, 0x41), 1000, std::string_view("proca_magisk\0", 13));  // (compresses to next to nothing: the string is not in the stream)
+    Bytes z(0x30, 0);
+    put_le32(z, 0x24, 0x016f2818);
+    append(z, pattern(0x200, 77));
+    append(z, compress(Codec::GZIP, flat));
+    put_le32(z, 0x2c, static_cast<uint32_t>(z.size()));
+
+    const Report r = kernel_report(z);  // no report: the kernel inside is found here
+    const Finding* m = get(r, Solution::Magisk);
+    EXPECT(m && m->strength == Strength::Confirmed && has_what(m, "proca_magisk at " + hex_of(1000)));
+    EXPECT(r.checked.size() == 1 && contains(r.checked[0].value, "the kernel inside the image"));
+    check_texts(r, "zimage");
+
+    const kernelinfo::Report kr = kernelinfo::analyze(z);
+    EXPECT(kr.payload.has_value());
+    const Report with_report = kernel_report(z, &kr);
+    EXPECT(get(with_report, Solution::Magisk) != nullptr && rootinfo::summary(with_report) == rootinfo::summary(r));
+
+    // read_payload() is what finds it, and says nothing for a kernel that is not kept like that
+    const std::optional<kernelinfo::Payload> inner = kernelinfo::read_payload(z);
+    EXPECT(inner && inner->plain == flat);
+    EXPECT(!kernelinfo::read_payload(noise_kernel(5000, 3)) && !kernelinfo::read_payload(Bytes{}));
+
+    // a stream that cannot be decompressed: the image is looked at as it is, and nothing is found in it, and nothing fails
+    Bytes broken = z;
+    for (size_t i = 0x230; i < 0x240; ++i) broken[i] ^= 0xff;
+    const Report b = kernel_report(broken);
+    EXPECT(b.findings.empty() && b.looked());
+    check_texts(b, "zimage broken");
+}
+
 // ------------------------------------------------------------------------------------------------------------------------------- together --
 
 void test_together() {
@@ -1435,6 +1468,25 @@ void test_together() {
     EXPECT(three.findings[0].solution == Solution::APatch);  // in the order they were found
     EXPECT(rootinfo::one_line(three).rfind("KernelSU (", 0) == 0);  // told in the order of the solutions
     check_texts(three, "apatch and kernelsu");
+
+    // combine(): what two reports (made on different threads, say) found is the report that one look at both would have made, and the one that was added is empty
+    {
+        Report a, b, one;
+        rootinfo::check_ramdisk(a, "ramdisk", cpio_of(magisk_files()));
+        rootinfo::check_kernel(b, in);
+        rootinfo::check_ramdisk(one, "ramdisk", cpio_of(magisk_files()));
+        rootinfo::check_kernel(one, in);
+        rootinfo::combine(a, std::move(b));
+        EXPECT(rootinfo::summary(a) == rootinfo::summary(one));
+        EXPECT(rootinfo::one_line(a) == rootinfo::one_line(one) && a.findings.size() == 1);
+        EXPECT(b.findings.empty() && b.checked.empty() && b.notes.empty());
+        // adding to a report that is empty, and adding an empty one
+        Report empty_into;
+        rootinfo::combine(empty_into, std::move(a));
+        EXPECT(rootinfo::summary(empty_into) == rootinfo::summary(one) && a.findings.empty());
+        rootinfo::combine(empty_into, Report{});
+        EXPECT(rootinfo::summary(empty_into) == rootinfo::summary(one));
+    }
 }
 
 void test_text() {
@@ -1651,6 +1703,7 @@ int run_root_tests() {
     test_apatch_not_a_preset();
     test_apatch_damage();
     test_magisk_kernel();
+    test_zimage();
     test_together();
     test_text();
     test_hostile_text();

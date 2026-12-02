@@ -1045,6 +1045,14 @@ std::optional<Config> read_config(const Bytes& kernel) {
     }
 }
 
+std::optional<Payload> read_payload(const Bytes& kernel) {
+    try {
+        return find_payload(kernel, probe(kernel));
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 Report analyze(const Bytes& kernel) {
     Report r;
     r.size = kernel.size();
