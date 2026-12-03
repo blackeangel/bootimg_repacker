@@ -92,7 +92,9 @@ one file per component (kernel, ramdisk, dtb, ...) into the output
 directory. Edit whatever you need to, then `pack`. What a component holds is taken out as far as it goes: a ramdisk becomes a folder, the
 device trees (those glued behind a kernel too) become `.dts` sources, and what the kernel says about itself -- the symbol table, the build
 configuration, the initramfs inside it, the certificates and keys -- is written to `kernel_info/`, which is information only (`pack` never reads
-it; `unpack --no-kernel-info` leaves it out), see *What the kernel says about itself* below.
+it; `unpack --no-kernel-info` leaves it out), see *What the kernel says about itself* below. Whether the image is **rooted** -- patched by Magisk,
+KernelSU or APatch -- is looked for in every ramdisk and kernel, told on one line (`root: ...`) and, when there is something to tell, written to
+`root_info.txt`; `info` tells it too, see *Is the image rooted?* below.
 
 The environment variable `ABR_THREADS=N` limits the number of threads (the result never depends on it); `NO_COLOR` and
 `ABR_PROGRESS=0` turn the colours and the progress bar off, and `ABR_COLUMNS=N` sets the width the lines are made for, see
@@ -995,6 +997,58 @@ limits; every kind of damage, and mutated archives that must be read or refused 
 a file is) and the live driver `kinfo_live.py`, which builds kernels from what `cpio`, `openssl`, `dtc`, `gcc`, `tar`, `zip`, `ar` and the compressors make and
 judges the folders with the same programs, and with `zlib` (see *How it is verified*).
 
+### Is the image rooted? Magisk, KernelSU, APatch
+
+`unpack` and `info` look for the three ways of rooting a phone in the ramdisks and the kernels of an image and say what they found on one line:
+
+```
+root: Magisk (patched ramdisk) -> out/root_info.txt
+root: APatch 0.13.9 (KernelPatch (the engine of APatch): its preset in the kernel image) -> out/root_info.txt
+root: no Magisk, KernelSU or APatch found (looked at: ramdisk, kernel)
+```
+
+`info` (boot and vendor_boot images) prints the same line, and under it what each finding rests on; it writes nothing. `unpack` writes `root_info.txt`
+beside the manifest when there is something to tell -- a finding, or a note such as "KP1158 is in the kernel but is not a KernelPatch preset (...)" --
+and nothing when there is not. There is no switch for it: the look is part of every `unpack` (the ramdisks are looked at on the threads that write
+their folders, the kernels on the threads of `kernel_info/`, and the result never depends on how many there are; a zImage or a bzImage is looked at inside, as
+`kernel_info/` does it, and `--no-kernel-info` does not turn this off). Like `kernel_info/` it is **information only**: `pack` never reads it, the file can be
+edited, deleted or replaced by a directory and the image comes back the same byte for byte (the tests do all of these). `abr` replaces only a file that it
+wrote (its first line says so), removes one of its own when a new `unpack` finds nothing -- it would say what is not there --, and leaves a `root_info.txt`
+that is somebody else's alone, saying so.
+
+**What counts.** `abr` looks for what the tools themselves test for and leave behind, never for a name that happens to be somewhere; a finding is
+**confirmed** when the tool's own check would call the image patched, and is **traces only** when some of what the tool leaves is there and that check
+is not met.
+
+| | where | confirmed | traces only |
+|---|---|---|---|
+| **Magisk** | the ramdisk | one of the three files that `magiskboot cpio ramdisk.cpio test` looks for: `.backup/.magisk` (the settings of the patch), `init.magisk.rc`, `overlay/init.magisk.rc` | `overlay.d/sbin/magisk*.xz`, `init-ld.xz`, `stub.xz` (xz-decompressed to see that a program is what is inside), the saved `.backup/init[.xz]`, `.backup/.rmlist`; in the kernel the renamed strings `proca_magisk` (confirmed: nothing else renames it) and `want_initramfs`, and the 40 bytes that replace Samsung's RKP check |
+| **KernelSU** | the ramdisk (`ksud boot-patch`) | `kernelsu.ko`, an ELF relocatable object with `.modinfo` (the vermagic it was built for, and so the KMI such as `android14-6.1`): the file that `ksud` itself tests for; `init.real` (the saved init), `ksu_config`, `stock_image.sha1` and the debug files are told next to it | a `kernelsu.ko` that is not such an object (not an ELF file, not relocatable, no `.modinfo`) |
+| | the kernel image (`ksud boot-patch-v2`) | a capsule behind the end of the kernel, `KSULKM1`, whose header holds the SHA-256 of the module -- checked here | a capsule whose module is not the one in the header |
+| | built into the kernel | `CONFIG_KSU=y` in the configuration the kernel carries, three or more symbols that only KernelSU has (`ksu_*`, `is_ksu_domain`, `setup_ksu_cred`...), or two of its strings (`/data/adb/ksud`, `u:object_r:ksu_file:s0`, `/data/adb/ksu/.allowlist`); SUSFS is told as a detail | one string, `CONFIG_KSU=m` |
+| **APatch** | the kernel (`kptools -p`) | the *preset* of KernelPatch: `KP1158` at the next 4 KiB border behind the kernel as the preset itself says it was (`kimg_size` rounded up to 4096), with the first bytes of the kernel as they were kept in it, which start with an arm64 branch (or `MZ` and a branch) -- the test of `kptools` itself | -- (the preset is proved or it is a note) |
+
+What is told besides the name: the settings of the Magisk patch exactly as `.backup/.magisk` holds them (`KEEPVERITY`, `KEEPFORCEENCRYPT`, `RECOVERYMODE`,
+`PREINITDEVICE`, `SHA1`); for KernelSU the KMI, the vermagic, the name, the SHA-256 and the parameters of the module; for APatch the **version of KernelPatch**
+(it is a field of the preset: `0.13.9`), the compile time, the version of the kernel it was made for, whether the kernel's first instruction branches to it,
+and the extra items (KPM modules and scripts) with their sizes. **The super key of APatch is never shown**, in the console, in `root_info.txt` or in `info`:
+only whether the image holds it as text, as a hash, or not at all (and "not looked at" for a preset of the older layout). The versions of Magisk and of
+KernelSU are **not** told: the image does not hold them as a value, and a number that is not proved is not shown. Text that comes from the image
+(a file name, a symbol, a setting) is printed with its control characters as escapes. SuperSU's `sbin/launch_daemonsu.sh`, a plain `sbin/su` and `init.xposed.rc`
+-- what Magisk calls "patched by unsupported programs" -- are told as "another su" and are not counted as one of the three.
+
+What it cannot know: that a patched image is the one that boots, that a device whose images are clean is not rooted another way (a root that a running
+system adds, an unlocked bootloader with a patched `vbmeta`, a module in another partition), or the version of Magisk. An image of a kind that has neither
+a ramdisk nor a kernel gets no `root:` line. **No image that was patched on a real phone by Magisk, KernelSU or APatch was at hand**, and none of the ten real
+images was rooted (none was told to be). The positive cases are built by the tests -- for Magisk from the commands of the `boot_patch.sh` that is inside the
+real packages (v27.0, v28.1, v30.0), with the programs of those packages; for KernelPatch around the real `kpimg-android` files of the releases 0.10.7, 0.12.0, 0.13.0
+and 0.13.8, whose version and compile time `abr` has to give as the files say; for KernelSU from the layout that `ksud` writes -- and none of those tools was run
+(they are read as data).
+
+The tests: the unit group `root` (`abr_unit_tests root`: 79,485 checks -- every layout of the three, the names that must not match, text from the image that
+must not reach a terminal as an escape, the super key that must not appear in any output, damaged and cut ramdisks, capsules and presets, and noise that
+must say nothing) and the live driver `root_live.py` (see *How it is verified*).
+
 ### Threads, console and progress
 
 `abr` runs at least two threads: one **writes to the terminal** and the others do the work. While a command runs, everything
@@ -1293,6 +1347,10 @@ They are used only as independent reference implementations to compare
 every directory it unpacked) and says where it is, to look at a failure or to take the images as the seeds of the
 fuzzer below.
 
+`ABR_REAL_ROOT_TOOLS=<directory>` names a folder that holds the Magisk `Magisk-*.apk` packages and the `kpimg-android` files of KernelPatch releases
+(anywhere below it): the root detection tests then build their images from the commands and the programs of the packages and around the real KernelPatch
+images. They are only read, never run. Without it the same tests run with stand-ins and say so (`note: no real Magisk or KernelPatch was tried`).
+
 #### Sanitizers and fuzzing
 
 ```sh
@@ -1572,6 +1630,19 @@ read what `abr` wrote with readers of their own. `livelib.py` is their harness: 
   offset at which `abr` found the banner is where `"%s version %s ("` has to be, `__initramfs_start` is where the initramfs is, `payload.bin` is what `zlib`
   makes of the stream, the config is what `zlib` makes of the IKCONFIG stream, and `openssl`, `cpio`, `readelf`, `dtc`, `tar`, `7z` and `ar` judge what is
   in the folders (the folder of an archive never has a name that `tar -tf`, `7z l` or `ar t` does not list).
+- `root_live.py`: root detection. The driver builds the images the way the three tools do and runs the real `abr` on them -- Magisk in six layouts (the
+  current one with `init-ld`, the one of v27 with `magisk32.xz` and `magisk64.xz`, `init.magisk.rc`, `overlay/init.magisk.rc`, `.backup/.magisk` alone, and the
+  files of the patch without any of the three, which is "traces only"); KernelSU as a module in the ramdisk (`readelf` is the second judge of the vermagic that
+  `abr` tells), as a capsule behind a kernel (the SHA-256 is that of the module; a module that was changed is not confirmed), as `CONFIG_KSU=y` and as its strings;
+  APatch with the preset in each layout, the version, the super key in each form it can be stored in (never shown anywhere), a preset that is not where `kptools`
+  puts it, first bytes that are not a branch, and the bare text `KP1158` -- in a boot image of header version 0, an init_boot image, vendor_boot v3 and v4 (the root
+  in the second ramdisk), with plain and gzip ramdisks and several cpio archives one after the other. It checks that nothing that is not there is told (a stock
+  ramdisk, a recovery that carries `magiskboot`, a TWRP's `supersu/su`, the names of Magisk's files where Magisk does not put them), that `info` says what
+  `unpack` says and writes nothing, that `pack` gives the image back whatever happens to `root_info.txt`, that unpacking again replaces the file `abr` wrote,
+  removes it when nothing is found and leaves a foreign file alone, that 1 and 8 threads give the same file, and that bytes changed inside the ramdisk, the
+  capsule and the preset, and cut images, never make an unpack fail. With `ABR_REAL_ROOT_TOOLS` the ramdisks are built from the commands of the
+  `boot_patch.sh` of each real Magisk package with the programs in it (the ELF sizes `abr` tells are those of the files), and the kernels carry the real
+  `kpimg-android` of each KernelPatch release; with `ABR_REAL_IMAGES` each real image is judged against the files of its own unpacked ramdisk and the bytes of its kernel.
 - `png_oracle.py`: `abr`'s PNG reader and writer against Pillow and, where it is installed, ImageMagick -- every colour type and bit
   depth, interlaced files.
 - The FAT and GPT files of `run_tests.sh`, and the fuzzers below, which take every one of these images as a seed.
@@ -1587,7 +1658,10 @@ two; a file, a long name and a UTF-8 name in their folders; the mode, the owner 
 does. (Its first runs found places that it did not look at: the bytes of the archives `initramfs.cpio`, the `flags` line, the byte order of the
 table of symbols, the line about a tree in a gzip stream and the notes under an archive in `summary.txt`; it reads all of them now.) Pillow and `cryptography` are judges of the suite: where Python does
 not have them those checks are skipped with a note, and `ABR_REQUIRE_ORACLES` makes that a failure (the CI does) -- as it does for `openssl`,
-`readelf`, `mkimage` and `gcc`, which `kinfo_live.py` needs.
+`readelf`, `mkimage` and `gcc`, which `kinfo_live.py` needs. The driver of root detection (`root_live.py`) is judged the same way, by a copy that changes one byte
+of `root_info.txt` -- 28 places: the heading, the result, `confirmed` and `traces only`, the method and the evidence, the settings of Magisk one by one, the KMI,
+the vermagic, the SHA-256 and the parameters of KernelSU, the version, the place of the preset, the compile time, the key line and the extra item of APatch, a
+note, the line about another su -- and it has to fail on every one of them; it does.
 
 What has **not** been done for these images:
 
