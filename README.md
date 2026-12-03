@@ -19,7 +19,7 @@ build-time contents:
 | boot (header v0-v4, and Marvell's PXA variant of v0) | `boot.img`, `init_boot.img`, `boot-debug.img`, `boot-test-harness.img`, `recovery.img`, `recovery-two-step.img`, the Samsung Galaxy J1 / Core Prime / Tab 4 boot images |
 | vendor_boot (header v3-v4) | `vendor_boot.img`, `vendor_boot-debug.img`, `vendor_kernel_boot.img` |
 | dtbo | `dtbo.img` (and the ACPIO variant) |
-| dtb | raw or concatenated Flattened Device Tree blobs, with the gaps between them and an AVB hash footer on the partition; see below |
+| dtb | raw or concatenated Flattened Device Tree blobs, with the gaps between them and an AVB hash footer on the partition; also the `dt` and the `second` of a boot image when a dtb is put there; see below |
 | QCDT (v1-v3) | Qualcomm's device tree table (`QCDT`, what `dtbTool` makes): `dt.img`, or the table of a boot image; a folder of `.dts` or `.dtb` files is packed into one; see below |
 | AML_ (v1, v2) | Amlogic's container of device trees (`AML_`): the `dtb` partition of an Amlogic box, or the `second` of its boot image (the TWRP recoveries for the S905, S912 and the like); see below |
 | vbmeta (AVB) | `vbmeta.img`, `vbmeta_system.img`, and AVB footers appended to other partitions |
@@ -856,9 +856,9 @@ no image of a phone of these makers: see *How it is verified*.
 ### Device trees: dtb and QCDT
 
 **A device tree comes out as source text, and goes in compiled.** Wherever `unpack` finds one -- a dtb file or partition, the `dtb` of a
-boot or vendor_boot image, the trees of a dtbo table (`dtbo.img`, or a boot image's `recovery_dtbo`), a QCDT table, the `flat_dt` images of a FIT
--- it writes a `.dts` file that a person can read and edit (`entry0.dts`, `dtb/entry0.dts`, `recovery_dtbo/entry0.dts`, `dt/dtb0.dts`,
-`fdt_1.dts`), and `pack` compiles it again. The compiler is `abr`'s own (`abr::dts`): the whole language of `dtc` 1.7 -- `/dts-v1/`,
+boot or vendor_boot image, the `dt` or the `second` of a boot image that is a dtb (see below), the trees of a dtbo table (`dtbo.img`, or a boot
+image's `recovery_dtbo`), a QCDT table, the `flat_dt` images of a FIT -- it writes a `.dts` file that a person can read and edit (`entry0.dts`,
+`dtb/entry0.dts`, `second/entry0.dts`, `recovery_dtbo/entry0.dts`, `dt/dtb0.dts`, `fdt_1.dts`), and `pack` compiles it again. The compiler is `abr`'s own (`abr::dts`): the whole language of `dtc` 1.7 -- `/dts-v1/`,
 `/plugin/`, `/include/`, `/delete-node/`, `/delete-property/`, `/omit-if-no-ref/`, `/memreserve/`, labels and references, `&{/path}`, the
 expressions of a cell, `/bits/`, `/incbin/`, the line markers of a C preprocessor's output (not the preprocessor: run `cpp` first for a
 source that has `#include <...>` or `#define`) -- with errors that name the file and the line, and the same bytes (the tests have `dtc`
@@ -895,6 +895,17 @@ the `kernel_dtb_*` keys has no trees. Trees are glued when from the first of the
 between the end of the stream and the first tree stay in the copy of the kernel in `.abr_raw/`, so they are gone after an edit of the kernel.
 The kernels of the other containers (uImage, Rockchip, ChromeOS, ...) are not looked at for trees yet. The layout of `unpack` and `info` lists
 the trees as rows of the kernel.
+
+**A dtb in the `dt` or in the `second` of a boot image** (header versions 0 to 2; a vendor that has no `dtb` section puts the tree there, and the
+`dt` of a Qualcomm image is a QCDT table or this): a field that starts with a device tree is unpacked as the trees it is made of, as the `dtb` section is --
+`dt/entry<N>.dts` or `second/entry<N>.dts` (`dt_count`, `dt<N>_file`; `second_count`, `second<N>_file`), zeros between two trees as `<field>_align` (or
+`<field><N>_pad`), what follows the last tree as `<field>_tail_zeros` or the file `<field>/tail.bin` -- and no file `dt.img` or `second` is written. An
+untouched `pack` gives the image back byte for byte; an edited source is compiled into its place (what follows it moves with the page); a tree that is added
+to the manifest (`second_count=3`, `second2_file=second/entry2.dts`) is in the image. A field that is no tree -- a second stage -- or whose tree is cut short
+(its `totalsize` runs past the end of the field) stays the file `second` or `dt.img`, with the reason in a note; a tree that `abr` cannot read as a tree
+stays a `.dtb` file at its place. A manifest that has the trees and the file (`second_file` and `second_count`), or the trees and the container of the
+field (`second_format=aml`, `dt_format=qcdt`), is refused: to put a file in the field again, take the `<field>_count` and `<field><N>_*` keys out and write
+`<field>_file`. The line of the field in `info` counts the trees (`second: 506 bytes (2 device trees)`), and the layout has a row for each.
 
 A **QCDT** table (what `dtbTool` makes, versions 1, 2 and 3) is the table of a Qualcomm boot image's device trees or the file `dt.img`: a
 table of entries -- the chipset, the platform, the subtype and the revision (from `qcom,msm-id` and `qcom,board-id`, `qcom,pmic-id`) --
@@ -1604,7 +1615,9 @@ read what `abr` wrote with readers of their own. `livelib.py` is their harness: 
   every picture unpacked, edited (another size, another coding) and packed again; the RLE24 writer against a transcription of `logo_gen.py`;
   names with control bytes in the tables of the images, which must not reach a terminal as they are.
 - `qcdt_live.py` and `qcdt_check.py` (a judge of a QCDT table that shares no code with `abr`; the trees are made by `dtc`), and
-  `dtb_live.py` (dtb partitions with gaps and with an AVB hash footer, which `avbtool verify_image` judges).
+  `dtb_live.py` (dtb partitions with gaps and with an AVB hash footer, which `avbtool verify_image` judges; and boot images that hold dtbs in the `dt`
+  and the `second` -- one tree to four, at an alignment, with gaps and a trailer, edited, added to by hand, unreadable, refused where the manifest
+  contradicts itself -- read back by a reader written in the driver, with `dtc` as the judge of every source).
 - `aml_live.py`: `AML_` containers of both versions and page sizes from 512 to 4096, written by the driver from the description of the format and
   read back by a reader that does what the u-boot of an Amlogic board does (it shares no code with `abr`; the trees are made by `dtc`),
   unpacked, edited (a tree that grows past a page, an id changed, an entry added, another page size, another version), refused where they

@@ -8,6 +8,9 @@ the zeros between them, the footer by its fields) and, for the footers, by avbto
           rule (kept one by one), a gap of bytes that are not zeros (the trees end there, the rest is a trailer), gaps and an alignment a person wrote
   footer  a hash footer without a signature, one signed with a key whose private half is in keys/, one signed with a key that abr does not have (signed with
           its test key, with a warning), a tree that does not fit the partition (refused)
+  fields  the `dt` and the `second` of a boot image that hold a dtb (one tree, several, at an alignment, with gaps and a trailer): a source for each tree in
+          dt/ and second/, an untouched pack that is the image, an edited source that is in the image, the manifest a person edits by hand (a tree added,
+          a file instead of the trees, keys that contradict one another), a tree that abr cannot read, and the `info` line that counts the trees
 
   dtb_live.py ABR AVBTOOL WORKDIR      exit status 1 when a check fails
 """
@@ -334,12 +337,274 @@ with live.section('2. footers'):
             live.check(d[:len(want)] == want and ft is not None and ft[0] == len(want), "footer_gaps edited: the trees with the gaps they had, and the footer protects them (%d bytes)" % len(want), str(ft))
             live.check(avb_verdict(out)[0], "footer_gaps edited: avbtool verifies the image")
 
-# ====================================================================================================================== 3. damaged images
-with live.section('3. damaged images'):
+# ========================================================================================================= 3. the dt and the second of a boot image
+FIELD_IMAGES = []  # the images of this section, for the damaged-image runs
+with live.section('3. the dt and the second of a boot image'):
+    import hashlib
+    import re
+
+    import fixtures as fx
+
+    PAGE = 2048
+    KERNEL = fx.blob(3000)
+    RAMDISK = fx.gz(fx.blob(1500))
+
+    def image(second=b"", dt=b"", version=0, dtb=b""):
+        """A boot image (header version 0: the Qualcomm layout, whose word 10 is the size of the dt), with the id that the sha1 scheme makes of it."""
+        ident = fx.boot_id(hashlib.sha1, version, KERNEL, RAMDISK, second, dt=dt if version == 0 else None, dtb=dtb)
+        return fx.boot_v012(version, KERNEL, RAMDISK, second=second, dt=dt, dtb=dtb, page=PAGE, cmdline="console=ttyS0", id_bytes=ident)
+
+    def parts_of(img):
+        """The components of a boot image of header version 0 as its header lays them out, page by page: name -> bytes (a reader written here)."""
+        w = struct.unpack_from("<10I", img, 8)
+        sizes = {"kernel": w[0], "ramdisk": w[2], "second": w[4], "dt": w[8] if w[8] > 2 else 0}
+        out, pos = {}, w[7]
+        for name in ("kernel", "ramdisk", "second", "dt"):
+            out[name] = img[pos:pos + sizes[name]]
+            pos += -(-sizes[name] // w[7]) * w[7]
+        return out
+
+    def source(f, field, i):
+        return os.path.join(f, manifest_get(f, "%s%d_file" % (field, i)))
+
+    def trees_in(f, field):
+        """The trees of a field of an unpacked folder: what dtc makes of each source."""
+        return [compile_source(source(f, field, i)) for i in range(int(manifest_get(f, field + "_count")))]
+
+    def set_tree(f, field, i, blob):
+        write(source(f, field, i), decompile(blob))
+
+    def raw_name(field):
+        """The file that a field is kept as when it is not trees."""
+        return "dt.img" if field == "dt" else "second"
+
+    def copy_of(f, tag):
+        g = live.fresh(tag)
+        shutil.copytree(f, g)
+        return g
+
+    def pack_of(f, tag):
+        """pack of a folder -> (the image or None, the text)."""
+        out = live.fresh(tag + ".img")
+        rc, text = live.run("pack", "-i", f, "-o", out)
+        return (read(out) if rc == 0 and os.path.isfile(out) else None), text
+
+    def unpack_case(label, field, content, want):
+        """`content` is in the field `field` of an image, and is the trees `want` and nothing else (or the trees, and a tail the caller looks at): info, unpack,
+        an untouched pack. -> the folder, or None."""
+        img = live.path(label + ".img")
+        write(img, image(**{field: content}))
+        FIELD_IMAGES.append((label, img))
+        rc, text = live.run("info", "-i", img)
+        m = re.search(r"^%s:\s+%d bytes \((\d+) device trees?" % (field, len(content)), text, re.M)
+        live.check(rc == 0 and m is not None and int(m.group(1)) == len(want), "%s: info says that the field has %d device tree(s)" % (label, len(want)), text[:700])
+        live.check(re.findall(r"^\s+0x[0-9a-f]+\s+\d+\s+device tree (\d+)\s*$", text, re.M) == [str(i) for i in range(len(want))],
+                   "%s: the layout of info has a row for each tree" % label, text[-700:])
+        f = live.fresh(label + ".u")
+        rc, text = live.run("unpack", "-i", img, "-o", f)
+        if not live.check(rc == 0, label + ": unpack", text[-400:]):
+            return None
+        live.check("byte-for-byte" in text, label + ": unpack says that the repack is identical", text[-300:])
+        live.check(re.findall(r"device tree (\d+)\s+file %s/entry(\d+)\.dts" % field, text) == [(str(i), str(i)) for i in range(len(want))],
+                   "%s: the layout of unpack names the source of each tree" % label, text[-700:])
+        live.check(manifest_get(f, field + "_count") == str(len(want)) and manifest_get(f, field + "_file") is None and not os.path.isfile(os.path.join(f, raw_name(field))),
+                   "%s: the field is %s_count trees, and not a file" % (label, field))
+        live.check(all(source(f, field, i) == os.path.join(f, field, "entry%d.dts" % i) for i in range(len(want))) and trees_in(f, field) == want,
+                   "%s: the sources are %s/entry<N>.dts, and dtc compiles each of them to its tree" % (label, field))
+        new = live.fresh(label + ".new")
+        rc, text = live.run("pack", "-i", f, "-o", new)
+        live.check(rc == 0 and same_bytes(new, img), label + ": an untouched pack is the image, byte for byte", text[-300:])
+        return f
+
+    for field in ("second", "dt"):
+        # one tree, two, four: back to back
+        for tag, ts in (("one", [A]), ("two", [A, B]), ("four", trees)):
+            f = unpack_case("%s_%s" % (field, tag), field, b"".join(ts), ts)
+            if f and tag == "two":
+                # a person adds a tree (a copy of the first) and, in another folder, takes the second one out
+                g = copy_of(f, "%s_two.more" % field)
+                shutil.copy(os.path.join(g, field, "entry0.dts"), os.path.join(g, field, "entry2.dts"))
+                manifest_set(g, field + "_count", "3")
+                manifest_set(g, field + "2_file", field + "/entry2.dts")
+                img, text = pack_of(g, "%s_two.more" % field)
+                live.check(img is not None and parts_of(img)[field] == A + B + A, "%s_two: a third tree added to the manifest is in the image" % field, text[-300:])
+                g = copy_of(f, "%s_two.fewer" % field)
+                manifest_set(g, field + "_count", "1")
+                img, text = pack_of(g, "%s_two.fewer" % field)
+                live.check(img is not None and parts_of(img)[field] == A, "%s_two: a count of 1 leaves one tree in the image" % field, text[-300:])
+                # a person edits a source (the name of the board, which gets longer): it is in the image, and the other tree is as it was
+                p = source(f, field, 0)
+                text = read(p).decode()
+                live.check('model = "tree_a";' in text, "%s_two: the source reads like the tree (the model is in it)" % field, text[:200])
+                write(p, text.replace('model = "tree_a";', 'model = "tree_a, a longer name written by a person";').encode())
+                img, text = pack_of(f, "%s_two.edited" % field)
+                if live.check(img is not None, "%s_two edited: pack" % field, text[-300:]):
+                    got = parts_of(img)
+                    live.check(got[field] == compile_source(p) + B and compile_source(p) != A, "%s_two edited: the field is the tree compiled from the edited source, and the second tree" % field)
+                    live.check(got["kernel"] == KERNEL and got["ramdisk"] == RAMDISK, "%s_two edited: the kernel and the ramdisk are as they were" % field)
+
+        # trees at multiples of an alignment: the one that explains every gap is recorded, and a bigger tree moves the ones behind it
+        for n in (16, 512):
+            gaps = aligned_gaps(trees, n)
+            label = "%s_aligned%d" % (field, n)
+            f = unpack_case(label, field, layout(trees, gaps), trees)
+            if not f:
+                continue
+            align = manifest_get(f, field + "_align")
+            live.check(align is not None and 1 <= int(align) <= n and n % int(align) == 0, "%s: %s_align is recorded and divides %d" % (label, field, n), str(align))
+            live.check(all(manifest_get(f, "%s%d_pad" % (field, i)) is None for i in range(4)), "%s: with an alignment there is no %s<N>_pad" % (label, field))
+            a = int(align or 1)
+            set_tree(f, field, 1, BIG)
+            img, text = pack_of(f, label + ".edited")
+            if live.check(img is not None, label + ": pack with a bigger tree", text[-300:]):
+                got = parts_of(img)
+                t = trees_of(got[field])
+                live.check([b for _, b in t] == [A, BIG, C, D], label + " edited: the four trees, the second one the new one", str(len(t)))
+                live.check(all(off % a == 0 for off, _ in t), label + " edited: every tree is at a multiple of %d" % a, str([off for off, _ in t]))
+                live.check(len(got[field]) == t[-1][0] + len(D) and got["kernel"] == KERNEL, label + " edited: nothing behind the last tree, and the kernel is as it was")
+
+        # gaps that follow no rule are kept one by one
+        gaps = [0, 3, 12, 0]
+        label = field + "_irregular"
+        f = unpack_case(label, field, layout(trees, gaps), trees)
+        if f:
+            live.check(manifest_get(f, field + "_align") is None and [manifest_get(f, "%s%d_pad" % (field, i)) for i in range(4)] == [None, "3", "12", None],
+                       label + ": %s<N>_pad are the gaps, and there is no alignment" % field)
+            set_tree(f, field, 0, BIG)
+            img, text = pack_of(f, label + ".edited")
+            live.check(img is not None and parts_of(img)[field] == layout([BIG, B, C, D], gaps), label + " edited: the new tree, and the others with the gaps they had", text[-300:])
+
+        # what follows the last tree: zeros are a count, anything else a file
+        label = field + "_zeros"
+        f = unpack_case(label, field, A + B + b"\0" * 100, [A, B])
+        if f:
+            live.check(manifest_get(f, field + "_tail_zeros") == "100" and manifest_get(f, field + "_tail_file") is None, label + ": %s_tail_zeros=100" % field)
+            rc, text = live.run("info", "-i", live.path(label + ".img"))
+            live.check(re.search(r"^%s:.*\(2 device trees, 100 bytes follow\)" % field, text, re.M) is not None, label + ": info says that 100 bytes follow the trees", text[:700])
+        label = field + "_trailer"
+        f = unpack_case(label, field, A + B + b"TRAILER-TEXT", [A, B])
+        if f:
+            live.check(manifest_get(f, field + "_tail_file") == field + "/tail.bin" and read(os.path.join(f, field, "tail.bin")) == b"TRAILER-TEXT",
+                       label + ": %s/tail.bin is what follows the trees" % field)
+            rc, text = live.run("info", "-i", live.path(label + ".img"))
+            live.check(re.search(r"^%s:.*\(2 device trees, 12 bytes follow\)" % field, text, re.M) is not None, label + ": info says that 12 bytes follow the trees", text[:700])
+            set_tree(f, field, 0, BIG)
+            img, text = pack_of(f, label + ".edited")
+            live.check(img is not None and parts_of(img)[field] == BIG + B + b"TRAILER-TEXT", label + " edited: the new tree, the other, and the trailer", text[-300:])
+
+        # a field that starts with a tree that is cut short is a file, with the reason
+        for label, content, reason in ((field + "_cut", A[:len(A) // 2], "totalsize"),):
+            img = live.path(label + ".img")
+            write(img, image(**{field: content}))
+            FIELD_IMAGES.append((label, img))
+            f = live.fresh(label + ".u")
+            rc, text = live.run("unpack", "-i", img, "-o", f)
+            live.check(rc == 0 and ("kept as the file %s" % raw_name(field)) in text and reason in text and "byte-for-byte" in text,
+                       label + ": unpack keeps it as the file %s, says why, and the repack is identical" % raw_name(field), text[-500:])
+            live.check(manifest_get(f, field + "_count") is None and manifest_get(f, field + "_file") == raw_name(field) and read(os.path.join(f, raw_name(field))) == content,
+                       label + ": the manifest has the file, and no trees")
+            rc, text = live.run("info", "-i", img)
+            live.check(re.search(r"^%s:\s+%d bytes \(kept as a file: " % (field, len(content)), text, re.M) is not None, label + ": info says that it is kept as a file", text[:700])
+            back, text = pack_of(f, label + ".back")
+            live.check(back is not None and back == read(img), label + ": an untouched pack is the image", text[-300:])
+
+        # a tree that abr cannot read as a tree (its structure block starts with a token that is none) stays a .dtb file of the field
+        bad = bytearray(A)
+        bad[struct.unpack_from(">I", A, 8)[0] + 3] = 0x0B
+        label = field + "_unreadable"
+        img = live.path(label + ".img")
+        write(img, image(**{field: bytes(bad) + B}))
+        FIELD_IMAGES.append((label, img))
+        f = live.fresh(label + ".u")
+        rc, text = live.run("unpack", "-i", img, "-o", f)
+        if live.check(rc == 0 and "byte-for-byte" in text, label + ": unpack, and the repack is identical", text[-400:]):
+            live.check(manifest_get(f, field + "_count") == "2" and (manifest_get(f, field + "0_file") or "").endswith(".dtb") and read(source(f, field, 0)) == bytes(bad) and
+                       (manifest_get(f, field + "1_file") or "").endswith(".dts"), label + ": the tree that cannot be read is a .dtb, the other a source")
+            back, text = pack_of(f, label + ".back")
+            live.check(back is not None and back == read(img), label + ": an untouched pack is the image", text[-300:])
+
+        # what a manifest cannot say: both a file and trees, a count that is none, a tree with no file, a source that is gone
+        base = unpack_case(field + "_refuse", field, A + B, [A, B])
+        if base:
+            raw_file_name = "mine.bin"
+            cases_bad = []
+            g = copy_of(base, field + "_refuse.both")
+            write(os.path.join(g, raw_file_name), b"x" * 100)
+            manifest_set(g, field + "_file", raw_file_name)
+            cases_bad.append(("a file and trees", g, (field + "_file", field + "_count")))
+            g = copy_of(base, field + "_refuse.zero")
+            manifest_set(g, field + "_count", "0")
+            cases_bad.append(("a count of 0", g, (field + "_count",)))
+            g = copy_of(base, field + "_refuse.nokey")
+            manifest_set(g, field + "1_file", None)
+            cases_bad.append(("a tree with no file", g, (field + "1_file",)))
+            g = copy_of(base, field + "_refuse.gone")
+            os.unlink(os.path.join(g, field, "entry1.dts"))
+            cases_bad.append(("a source that is gone", g, ("entry1.dts",)))
+            g = copy_of(base, field + "_refuse.format")
+            manifest_set(g, field + "_format", "aml" if field == "second" else "qcdt")
+            cases_bad.append(("a container format and trees", g, (field + "_count",)))
+            for what, g, words in cases_bad:
+                img, text = pack_of(g, field + "_refuse")
+                live.check(img is None and all(w in text for w in words) and "terminate called" not in text and "std::" not in text,
+                           "%s: refused, saying %s (%s)" % (field, " and ".join(words), what), text[-300:])
+            # the field is a file from now on: the trees of the manifest are gone, and the file is in the image
+            g = copy_of(base, field + "_tofile")
+            write(os.path.join(g, raw_file_name), b"MINE" * 50)
+            for key in ("_count", "0_file", "0_text_hash", "1_file", "1_text_hash"):
+                manifest_set(g, field + key, None)
+            manifest_set(g, field + "_file", raw_file_name)
+            shutil.rmtree(os.path.join(g, field))
+            img, text = pack_of(g, field + "_tofile")
+            live.check(img is not None and parts_of(img)[field] == b"MINE" * 50, "%s: a file instead of the trees is in the image" % field, text[-300:])
+
+    # the second and the dt both hold trees: the keys of the two do not meet, and each is edited alone
+    label = "both"
+    img = live.path(label + ".img")
+    write(img, image(second=A + B, dt=C + D))
+    FIELD_IMAGES.append((label, img))
+    f = live.fresh(label + ".u")
+    rc, text = live.run("unpack", "-i", img, "-o", f)
+    if live.check(rc == 0 and "byte-for-byte" in text, label + ": unpack, and the repack is identical", text[-400:]):
+        live.check(trees_in(f, "second") == [A, B] and trees_in(f, "dt") == [C, D], label + ": the trees of the second and of the dt, each in its own folder")
+        set_tree(f, "second", 1, BIG)
+        set_tree(f, "dt", 0, BIG)
+        out, text = pack_of(f, label + ".edited")
+        if live.check(out is not None, label + ": pack after an edit of one tree in each", text[-300:]):
+            got = parts_of(out)
+            live.check(got["second"] == A + BIG and got["dt"] == BIG + D and got["kernel"] == KERNEL and got["ramdisk"] == RAMDISK,
+                       label + " edited: each field has its own trees, the others are as they were")
+
+    # a boot image of header version 2: the second and the dtb section both have trees, and the info line of the dtb counts them
+    label = "v2"
+    img = live.path(label + ".img")
+    write(img, image(version=2, second=A + B, dtb=C + D))
+    FIELD_IMAGES.append((label, img))
+    rc, text = live.run("info", "-i", img)
+    live.check(rc == 0 and re.search(r"^second:\s+%d bytes \(2 device trees" % len(A + B), text, re.M) and re.search(r"^dtb:\s+%d bytes \(2 device trees" % len(C + D), text, re.M),
+               label + ": info counts the trees of the second and of the dtb", text[:700])
+    f = live.fresh(label + ".u")
+    rc, text = live.run("unpack", "-i", img, "-o", f)
+    if live.check(rc == 0 and "byte-for-byte" in text, label + ": unpack, and the repack is identical", text[-400:]):
+        live.check(manifest_get(f, "second_count") == "2" and manifest_get(f, "dtb_count") == "2" and trees_in(f, "second") == [A, B] and
+                   [compile_source(os.path.join(f, manifest_get(f, "dtb%d_file" % i))) for i in range(2)] == [C, D], label + ": the second/ and the dtb/ trees")
+        back, text = pack_of(f, label + ".back")
+        live.check(back is not None and back == read(img), label + ": an untouched pack is the image", text[-300:])
+    # a vendor_boot image: the same line
+    vimg = live.path("vendor.img")
+    write(vimg, fx.vendor_boot(3, [(0, "", b"", fx.gz(fx.blob(900)))], dtb=C + D))
+    rc, text = live.run("info", "-i", vimg)
+    live.check(rc == 0 and re.search(r"^dtb:\s+%d bytes \(2 device trees" % len(C + D), text, re.M) is not None, "vendor_boot: info counts the trees of the dtb", text[:700])
+
+# ====================================================================================================================== 4. damaged images
+with live.section('4. damaged images'):
     runs = 0
     for name, path in (("aligned512", live.path("aligned512.dtb")), ("irregular", live.path("irregular.dtb")), ("junk", live.path("junk.dtb"))):
         runs += live.damaged(name, read(path), seed=20261116)
     for label, img in cases:
         runs += live.damaged("footer_" + label, read(img), seed=20261117, head=0x1400)
+    for label, img in FIELD_IMAGES:
+        if label in ("second_aligned16", "dt_four", "second_trailer", "both", "v2"):
+            runs += live.damaged("field_" + label, read(img), seed=20261203)
 print("damaged-image runs: %d" % runs)
 sys.exit(live.finish("dtb"))

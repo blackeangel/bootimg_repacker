@@ -1772,6 +1772,22 @@ std::string table_summary(uint32_t version, uint32_t page_size, size_t entries, 
            (entries == 1 ? " entry, " : " entries, ") + std::to_string(trees) + (trees == 1 ? " device tree" : " device trees");
 }
 
+// A line for `info` for a field of an image that is a device tree, or several one behind the other (the `dt`, the `second` or the `dtb` of a boot image,
+// the `dtb` of a vendor_boot image): "2 device trees", and how many bytes follow the last of them when there are some. Nothing when the field does not
+// start with a tree.
+std::string trees_summary(const Bytes& field) {
+    if (!looks_like_fdt(field)) return {};
+    try {
+        const FdtBlobs split = split_fdt_blobs(field);
+        const size_t n = split.blobs.size();
+        std::string text = std::to_string(n) + (n == 1 ? " device tree" : " device trees");
+        if (split.consumed < field.size()) text += ", " + std::to_string(field.size() - split.consumed) + " bytes follow";
+        return text;
+    } catch (const FormatError& e) {
+        return std::string("kept as a file: ") + e.what();
+    }
+}
+
 void save_qcdt(Manifest& m, const fs::path& dir, const std::string& prefix, const std::string& subdir, const qcdt::Table& t) {
     m.set_u32(prefix + "version", t.version);
     m.set_u32(prefix + "page_size", t.page_size);
@@ -1988,9 +2004,20 @@ void unpack_boot(const Bytes& whole, const fs::path& dir) {
             note(std::string("the second of this image is an Amlogic device tree container, and it is kept as the file second: ") + e.what());
         }
     }
+    // A `second` that is a device tree itself, or several one behind the other (a dtb file put in the field), is unpacked as the trees it is made of --
+    // second/entry<N>.dts, with the zeros between them and what follows the last, as for the dtb of the image -- when abr can write them again byte for
+    // byte. Any other `second` is a file. (The keys go into their own manifest first: whether the second is a component, and so a source of the
+    // decode below, is known only when the trees are saved.)
+    Manifest second_keys;
+    bool second_trees = false;
+    if (!second_table && looks_like_fdt(img.second)) {
+        std::string why;
+        second_trees = try_save_tree_section(second_keys, dir, "second", "second", img.second, why);
+        if (!second_trees && !why.empty()) note("the second of this image is kept as the file second: " + why);
+    }
     {
         std::vector<ComponentSource> sources = {{&img.kernel, "kernel", true}, {&img.ramdisk, "ramdisk.cpio"}};
-        if (!second_table) sources.push_back({&img.second, "second"});
+        if (!second_table && !second_trees) sources.push_back({&img.second, "second"});
         auto parts = save_components(dir, sources);
         record_component(m, "kernel", "kernel", parts[0]);
         if (parts[0].glued) save_tree_section(m, dir, "kernel_dtb", *parts[0].glued, "kernel_dtb.bin");
@@ -1998,6 +2025,8 @@ void unpack_boot(const Bytes& whole, const fs::path& dir) {
         if (second_table) {
             m.set("second_format", "aml");
             save_aml(m, dir, "second_", "second", *second_table);
+        } else if (second_trees) {
+            for (const auto& [key, value] : second_keys.entries()) m.set(key, value);
         } else {
             record_component(m, "second", "second", parts[2]);
         }
@@ -2005,7 +2034,8 @@ void unpack_boot(const Bytes& whole, const fs::path& dir) {
         save_kernel_info(dir, {kernel_for_info(parts[0], img.kernel)});
     }
     {
-        // A Qualcomm device tree table that abr can write again byte for byte is unpacked into its trees and its entries; any other dt is a file.
+        // A Qualcomm device tree table that abr can write again byte for byte is unpacked into its trees and its entries; a dt that is a device tree, or
+        // several one behind the other, into the trees (dt/entry<N>.dts, as the second above is); any other dt is a file.
         bool table = false;
         if (qcdt::looks_like(img.dt)) {
             try {
@@ -2019,6 +2049,11 @@ void unpack_boot(const Bytes& whole, const fs::path& dir) {
             } catch (const FormatError& e) {
                 note(std::string("the dt of this image is a Qualcomm device tree table, and it is kept as the file dt.img: ") + e.what());
             }
+        }
+        if (!table && looks_like_fdt(img.dt)) {
+            std::string why;
+            table = try_save_tree_section(m, dir, "dt", "dt", img.dt, why);
+            if (!table && !why.empty()) note("the dt of this image is kept as the file dt.img: " + why);
         }
         if (!table) save_raw(m, dir, "dt", img.dt, "dt.img");
     }
@@ -2097,19 +2132,26 @@ Bytes repack_boot(const Manifest& m, const fs::path& dir, const RepackOptions& o
     if (m.has("tail_padding_kept")) img.kept_tail_padding = m.get_size("tail_padding_kept", 0);
 
     {
-        // A `second` that is a container of device trees is built from the entries and the trees of the manifest; any other is a component.
-        const bool second_table = m.has("second_format");
+        // A `second` that is a container of device trees is built from the entries and the trees of the manifest, and so is one that is device trees one
+        // behind the other (second_count, second<N>_file); any other is a component.
+        const bool second_table = m.has("second_format"), second_trees = m.has("second_count");
         if (second_table) {
             if (m.get("second_format") != "aml")
                 throw FormatError("manifest.txt: second_format=" + shown(m.get("second_format")) + " is not a format abr knows (aml)");
             if (m.has("second_file"))
                 throw FormatError("manifest.txt has second_file and second_format=aml: the second of the image is either a file or a container made of the entries and "
                                   "trees of the manifest. Take out the one that is not meant");
+            if (second_trees)
+                throw FormatError("manifest.txt has second_count and second_format=aml: the second of the image is either a container made of the entries and trees "
+                                  "of the manifest, or device trees one behind the other (second_count). Take out the one that is not meant");
         }
-        auto parts = load_components(m, dir, second_table ? std::vector<std::string>{"kernel", "ramdisk"} : std::vector<std::string>{"kernel", "ramdisk", "second"}, opt);
+        std::vector<std::string> wanted = {"kernel", "ramdisk"};
+        if (!second_table && !second_trees) wanted.push_back("second");
+        auto parts = load_components(m, dir, wanted, opt);
         img.kernel = std::move(parts[0]);
         img.ramdisk = std::move(parts[1]);
         if (second_table) img.second = aml::build(load_aml(m, dir, "second_"));
+        else if (second_trees) img.second = load_tree_section(m, dir, "second");
         else img.second = std::move(parts[2]);
     }
     if (m.has("dt_format")) {
@@ -2118,9 +2160,12 @@ Bytes repack_boot(const Manifest& m, const fs::path& dir, const RepackOptions& o
         if (m.has("dt_file"))
             throw FormatError("manifest.txt has dt_file and dt_format=qcdt: the dt of the image is either a file or a table made of the entries and trees "
                               "of the manifest. Take out the one that is not meant");
+        if (m.has("dt_count"))
+            throw FormatError("manifest.txt has dt_count and dt_format=qcdt: the dt of the image is either a table made of the entries and trees of the manifest, "
+                              "or device trees one behind the other (dt_count). Take out the one that is not meant");
         img.dt = qcdt::build(load_qcdt(m, dir, "dt_"));
     } else {
-        img.dt = load_raw(m, dir, "dt");
+        img.dt = load_tree_section(m, dir, "dt");  // the trees of the manifest (dt_count, dt<N>_file), or the file dt_file, or nothing
     }
     img.recovery_dtbo = load_tree_section(m, dir, "recovery_dtbo");
     img.dtb = load_tree_section(m, dir, "dtb");
@@ -6034,25 +6079,34 @@ void print_info(const fs::path& path) {
                         about += std::string("kept as a file: ") + e.what();
                     }
                     std::cout << " (" << about << ")";
+                } else if (const std::string about = trees_summary(img.second); !about.empty()) {
+                    std::cout << " (" << about << ")";
                 }
                 std::cout << "\n";
             }
             if (!img.dt.empty()) {
-                std::cout << "dt (QCDT):      " << img.dt.size() << " bytes";
-                if (qcdt::looks_like(img.dt)) {
-                    std::string about;
+                const bool table = qcdt::looks_like(img.dt);
+                std::cout << (table ? "dt (QCDT):      " : "dt:             ") << img.dt.size() << " bytes";
+                std::string about;
+                if (table) {
                     try {
                         about = qcdt_summary(qcdt::parse(img.dt, img.page_size));
                     } catch (const FormatError& e) {
                         about = std::string("kept as a file: ") + e.what();
                     }
-                    std::cout << " (" << about << ")";
+                } else {
+                    about = trees_summary(img.dt);
                 }
+                if (!about.empty()) std::cout << " (" << about << ")";
                 std::cout << "\n";
             }
             if (!img.recovery_dtbo.empty())
                 std::cout << "recovery_dtbo:  " << img.recovery_dtbo.size() << " bytes\n";
-            if (!img.dtb.empty()) std::cout << "dtb:            " << img.dtb.size() << " bytes\n";
+            if (!img.dtb.empty()) {
+                std::cout << "dtb:            " << img.dtb.size() << " bytes";
+                if (const std::string about = trees_summary(img.dtb); !about.empty()) std::cout << " (" << about << ")";
+                std::cout << "\n";
+            }
             if (!img.boot_signature.empty())
                 std::cout << "boot_signature: " << img.boot_signature.size() << " bytes\n";
             if (img.header_version <= 2)
@@ -6078,7 +6132,9 @@ void print_info(const fs::path& path) {
             if (const std::string t = tails_text({{"board_name", &img.board_name_tail}, {"cmdline", &img.cmdline_tail}});
                 !t.empty())
                 std::cout << "field tails:    " << t << " (bytes behind the NUL that ends the text, kept)\n";
-            std::cout << "dtb:            " << img.dtb.size() << " bytes\n";
+            std::cout << "dtb:            " << img.dtb.size() << " bytes";
+            if (const std::string about = trees_summary(img.dtb); !about.empty()) std::cout << " (" << about << ")";
+            std::cout << "\n";
             std::cout << "bootconfig:     " << img.bootconfig.size() << " bytes\n";
             std::cout << "ramdisk fragments: " << img.ramdisk_fragments.size() << "\n";
             for (size_t i = 0; i < img.ramdisk_fragments.size(); ++i) {

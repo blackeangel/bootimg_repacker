@@ -125,11 +125,14 @@ Layout boot(const BootImage& img) {
         tree_section(l, Bytes(img.kernel.begin() + static_cast<std::ptrdiff_t>(glued->start), img.kernel.end()), kernel_at + glued->start, 1, "kernel_dtb");
     part("ramdisk", "ramdisk", img.ramdisk);
     const uint64_t second_at = pos;
-    part("second", "second", img.second, aml::looks_like(img.second) ? "Amlogic device tree container (AML_)" : "second stage");
+    part("second", "second", img.second,
+         aml::looks_like(img.second) ? "Amlogic device tree container (AML_)" : looks_like_fdt(img.second) ? "device tree" : "second stage");
     if (aml::looks_like(img.second)) nest(l, aml(img.second, "second_"), second_at, 1);  // (the table and its trees, which are files of their own)
+    else if (looks_like_fdt(img.second)) tree_section(l, img.second, second_at, 1, "second");  // (a dtb in the field: a source for each tree)
     const uint64_t dt_at = pos;
     part("dt", "dt", img.dt, qcdt::looks_like(img.dt) ? "Qualcomm device tree table (QCDT)" : "device tree");
     if (qcdt::looks_like(img.dt)) nest(l, qcdt(img.dt, "dt_"), dt_at, 1);  // (the table and its trees, which are files of their own)
+    else if (looks_like_fdt(img.dt)) tree_section(l, img.dt, dt_at, 1, "dt");  // (a dtb in the field: a source for each tree)
     const uint64_t recovery_dtbo_at = pos;
     part("recovery dtbo", "recovery_dtbo", img.recovery_dtbo);
     tree_section(l, img.recovery_dtbo, recovery_dtbo_at, 1, "recovery_dtbo");
