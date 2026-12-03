@@ -4,7 +4,7 @@
 # real abr and against two sabotaged copies of it (tests/tools/abr_sabotage.py): one that changes ONE byte of the image `pack` wrote, one that changes ONE byte
 # of the biggest file `unpack` wrote. A driver has to pass with the real abr and to fail with both; one that passes with a sabotaged abr judges nothing.
 # Then the driver of kernel_info/ (kinfo_live.py) against a third sabotaged copy, once for every kind of file and every field of summary.txt that `unpack` writes
-# there: it changes ONE byte of that file, and the driver has to notice every one.
+# there: it changes ONE byte of that file, and the driver has to notice every one. The same for the driver of root detection (root_live.py) and root_info.txt.
 #
 #   tests/tools/sabotage_check.sh <abr> <work directory> [<boot_lk2nd.img, the real QCDT image> [<TWRP Recovery Amlogic S9xx.img, the real AML_ image>
 #                                                          [<the directory of the real images, for the kernels>]]]
@@ -37,8 +37,9 @@ gen() { # gen <label> <command...>: the images the drivers are given, made by th
     shift
     "$@" >"$WORK/gen_$label.log" 2>&1 || { echo "the generator '$label' failed (see $WORK/gen_$label.log)" >&2; exit 2; }
 }
-# ABR_SABOTAGE_ONLY=kinfo: only the driver of kernel_info/ (the others need Pillow, cryptography and the reference tools; this one needs cpio, dtc, openssl, ...)
-if [ "${ABR_SABOTAGE_ONLY:-}" = kinfo ]; then
+# ABR_SABOTAGE_ONLY=kinfo: only the driver of kernel_info/ (the others need Pillow, cryptography and the reference tools; this one needs cpio, dtc, openssl, ...);
+# ABR_SABOTAGE_ONLY=root: only the driver of root detection (it needs python3 and, as a second judge, readelf)
+if [ "${ABR_SABOTAGE_ONLY:-}" = kinfo ] || [ "${ABR_SABOTAGE_ONLY:-}" = root ]; then
     drivers=()
 else
     drivers=(splash rle mbn mtk qcdt aml dtb)
@@ -186,7 +187,7 @@ kinfo_targets=(
     "summary: the .meta of an archive|summary.txt|as a folder: binaries/00_tar_1000/ and binaries/(0)0_tar_1000\\.meta"
     "summary: what a folder does not have|summary.txt|(1) hard link is a copy of the file it links to"
 )
-if [ -n "${ABR_SABOTAGE_KINFO:-1}" ]; then
+if [ -n "${ABR_SABOTAGE_KINFO:-1}" ] && [ "${ABR_SABOTAGE_ONLY:-}" != root ]; then
     printf '\n%-46s %s\n' "kernel_info/ (kinfo_live.py): one byte of" "the driver"
     rm -rf "$WORK/run_kinfo.real"
     python3 -I "$HERE/kinfo_live.py" "$ABR" "$WORK/run_kinfo.real" "$REAL_DIR" >"$WORK/kinfo_real.log" 2>&1
@@ -212,6 +213,73 @@ if [ -n "${ABR_SABOTAGE_KINFO:-1}" ]; then
         fails=$(grep -c -E '^FAIL|^Traceback|^AssertionError' "$WORK/kinfo_$n.log")
         if [ "$changed" -eq 0 ]; then
             printf '%-46s %s\n' "$label" "NOT APPLIED (no such file in any unpack: the pattern '$file' is wrong, or the driver does not make it)"
+            bad=1
+        elif [ $rc -eq 0 ]; then
+            printf '%-46s %s\n' "$label" "NOT NOTICED ($changed bytes changed)"
+            bad=1
+        else
+            printf '%-46s %s\n' "$label" "notices ($changed bytes changed, $fails lines)"
+        fi
+    done
+fi
+
+# ---- root detection: one byte of root_info.txt, field by field, "label|the file|what to change" as above (the file is always root_info.txt). What the driver does not
+# read -- the sentences of the "why" of every piece of evidence, the introduction, the "looked at" block -- is told exactly by the unit tests (group root).
+root_targets=(
+    "the heading|root_info.txt|^(a)br root detection"
+    "the result|root_info.txt|^result: (\\w)"
+    "the name of a solution|root_info.txt|^(K)ernelSU -- confirmed"
+    "confirmed|root_info.txt|^Magisk -- (c)onfirmed"
+    "traces only|root_info.txt|^Magisk -- (t)races only"
+    "the method|root_info.txt|^    (p)atched ramdisk"
+    "the place of an evidence|root_info.txt|^    (r)amdisk: \\.backup/\\.magisk"
+    "the name of an evidence|root_info.txt|^    ramdisk: (\\.)backup/\\.magisk"
+    "what a stream holds|root_info.txt|that holds an (E)LF file of 4000 bytes"
+    "the size of the program in a stream|root_info.txt|holds an ELF file of (4)000 bytes"
+    "Magisk: KEEPVERITY|root_info.txt|KEEPVERITY: (\\w)"
+    "Magisk: KEEPFORCEENCRYPT|root_info.txt|KEEPFORCEENCRYPT: (\\w)"
+    "Magisk: PREINITDEVICE|root_info.txt|PREINITDEVICE: (\\w)"
+    "Magisk: SHA1|root_info.txt|SHA1: (\\w)"
+    "KernelSU: the KMI|root_info.txt|KMI: (a)ndroid"
+    "KernelSU: the vermagic of the module|root_info.txt|module vermagic: (\\d)"
+    "KernelSU: the name of the module|root_info.txt|module name: (k)ernelsu"
+    "KernelSU: the SHA-256 of the module|root_info.txt|module SHA-256: (\\w)"
+    "KernelSU: the parameters|root_info.txt|module parameters: (a)llow_shell"
+    "KernelSU: where the capsule is|root_info.txt|KSULKM1 capsule at 0x(\\w)"
+    "APatch: the version in the heading|root_info.txt|^APatch 0\\.1(3)\\.9 -- confirmed"
+    "APatch: where the preset is|root_info.txt|KP1158 preset at 0x(\\w)"
+    "APatch: the compile time|root_info.txt|compile time: (J)an"
+    "APatch: the kernel it was made for|root_info.txt|kernel it was made for: (\\d)"
+    "APatch: the super key|root_info.txt|super key: (s)tored in the image as text"
+    "APatch: the extra item|root_info.txt|extra item 1: (k)pm"
+    "a note|root_info.txt|^  kernel: (K)P1158 is in the kernel but"
+    "another su|root_info.txt|^(a)nother su -- traces only"
+)
+if [ -n "${ABR_SABOTAGE_ROOT:-1}" ] && [ "${ABR_SABOTAGE_ONLY:-}" != kinfo ]; then
+    printf '\n%-46s %s\n' "root detection (root_live.py): one byte of" "the driver"
+    rm -rf "$WORK/run_root.real"
+    python3 -I "$HERE/root_live.py" "$ABR" "$WORK/run_root.real" "$REAL_DIR" >"$WORK/root_real.log" 2>&1
+    if [ $? -ne 0 ]; then
+        printf '%-46s %s\n' "the real abr" "FAILS (see $WORK/root_real.log)"
+        bad=1
+    else
+        printf '%-46s %s\n' "the real abr" "passes ($(tail -n 1 "$WORK/root_real.log"))"
+    fi
+    n=0
+    for target in "${root_targets[@]}"; do
+        IFS='|' read -r label file find <<<"$target"
+        n=$((n + 1))
+        if [ -n "${ABR_SABOTAGE_FILTER:-}" ] && ! grep -q -E -- "$ABR_SABOTAGE_FILTER" <<<"$label"; then continue; fi
+        d="$WORK/run_root.$n"
+        rm -rf "$d"
+        : >"$WORK/root_$n.sab"
+        ABR_REAL="$ABR" SAB=root SAB_FIND="$find" SAB_LOG="$WORK/root_$n.sab" \
+            python3 -I "$HERE/root_live.py" "$SABOTAGE" "$d" - >"$WORK/root_$n.log" 2>&1
+        rc=$?
+        changed=$(wc -l <"$WORK/root_$n.sab")
+        fails=$(grep -c -E '^FAIL|^Traceback|^AssertionError' "$WORK/root_$n.log")
+        if [ "$changed" -eq 0 ]; then
+            printf '%-46s %s\n' "$label" "NOT APPLIED (no root_info.txt that has '$find': the driver does not make it)"
             bad=1
         elif [ $rc -eq 0 ]; then
             printf '%-46s %s\n' "$label" "NOT NOTICED ($changed bytes changed)"

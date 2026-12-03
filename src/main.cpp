@@ -6059,7 +6059,7 @@ void print_info(const fs::path& path) {
                 std::cout << "id scheme:      " << id_scheme_name(img.id_scheme) << "\n";
             if (const std::string t = padding_text(img.section_padding, BootImage::kSectionNames); !t.empty())
                 std::cout << "section padding: " << t << " (bytes that are not zero behind the end of a component, kept)\n";
-            print_root_info({{"kernel", &img.kernel, true}, {"ramdisk", &img.ramdisk, false}});
+            print_root_info({{"ramdisk", &img.ramdisk, false}, {"kernel", &img.kernel, true}});  // (the order in which unpack says what it looked at)
             Envelope env = Envelope::capture(host, off, img.consumed);
             print_envelope_info(env);
             print_avb1_info(env, host, off, img.consumed);

@@ -8039,6 +8039,13 @@ live_driver "kernel_info/: every piece of a kernel judged by cpio, openssl, dtc,
 grep -h '^SKIP' lv_kinfo.log 2>/dev/null || true
 [ -n "${ABR_REAL_IMAGES:-}" ] || echo "note: no real kernel was tried (ABR_REAL_IMAGES is not set)"
 
+# ---- root detection: Magisk, KernelSU, APatch. ABR_REAL_ROOT_TOOLS: a directory with the Magisk-*.apk packages and the kpimg-android files of KernelPatch releases
+rm -rf lv_root_work
+live_driver "root detection: Magisk (every layout), KernelSU (module, capsule, built in) and APatch (every preset layout, the super key never shown) in boot, init_boot and vendor_boot; nothing that is not there; root_info.txt replaced, removed, somebody else's; pack never reads it; threads; damaged images; real packages and real images" \
+    lv_root.log python3 -I "$TOOLS/root_live.py" "$ABR" lv_root_work "${ABR_REAL_IMAGES:--}" "${ABR_REAL_ROOT_TOOLS:--}"
+grep -h '^SKIP' lv_root.log 2>/dev/null || true
+[ -n "${ABR_REAL_ROOT_TOOLS:-}" ] || echo "note: no real Magisk or KernelPatch was tried (ABR_REAL_ROOT_TOOLS is not set)"
+
 # ---- dtb: trees that are not back to back, and an AVB footer on a dtb partition
 if [ -f "$AVBTOOL" ] && command -v openssl >/dev/null 2>&1; then
     rm -rf lv_dtb_work
