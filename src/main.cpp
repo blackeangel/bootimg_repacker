@@ -667,14 +667,14 @@ bool g_kernel_info = true;
 rootinfo::Report g_root;
 
 // What the field of the image that held the kernel was, for the first lines of kernel_info/summary.txt.
-std::vector<std::string> kernel_container_lines(const DecodedComponent& k, const Bytes& raw) {
+std::vector<std::string> kernel_container_lines(const DecodedComponent& k, const Bytes& raw, const std::string& prefix = "kernel") {
     std::vector<std::string> out;
     if (k.mtk_name) out.push_back("a MediaTek sub-header (" + *k.mtk_name + ") in front of it, kept for pack");
     if (k.codec == Codec::NONE) out.push_back("the kernel is not compressed (the file kernel)");
     else
         out.push_back(std::string(codec_name(k.codec)) + " stream of " + std::to_string(k.stored(raw).size()) + " bytes that holds " + std::to_string(k.plain.size()) +
                       " bytes: the file kernel is what it holds");
-    if (k.glued) out.push_back("device trees glued behind it, " + std::to_string(k.glued->size()) + " bytes: kernel_dtb/");
+    if (k.glued) out.push_back("device trees glued behind it, " + std::to_string(k.glued->size()) + " bytes: " + prefix + "_dtb/");
     return out;
 }
 
@@ -684,11 +684,11 @@ struct KernelForInfo {
     std::vector<std::string> container;
 };
 
-KernelForInfo kernel_for_info(const DecodedComponent& k, const Bytes& raw) {
+KernelForInfo kernel_for_info(const DecodedComponent& k, const Bytes& raw, const std::string& prefix = "kernel") {
     KernelForInfo out;
     if (k.present && !k.plain.empty()) {
         out.plain = &k.plain;
-        out.container = kernel_container_lines(k, raw);
+        out.container = kernel_container_lines(k, raw, prefix);
     }
     return out;
 }
@@ -1710,6 +1710,13 @@ void save_tree_section(Manifest& m, const fs::path& dir, const std::string& key,
     save_raw(m, dir, key, section, raw_file);
 }
 
+// The device trees glued behind the stream of a kernel (`Image.gz-dtb`; kernel.hpp), as the sources `<prefix>_dtb/entry<N>.dts` and the keys that go with them
+// (`<prefix>_dtb_count`, ...): load_component() puts them behind the stream again. For the kernel of a boot image the prefix is `kernel`, for the payload of
+// a uImage `data`, for the kernel segment of an ELF image the prefix of the segment.
+void record_glued_trees(Manifest& m, const fs::path& dir, const std::string& prefix, const DecodedComponent& d) {
+    if (d.glued) save_tree_section(m, dir, prefix + "_dtb", *d.glued, prefix + "_dtb.bin");
+}
+
 Bytes load_tree_section(const Manifest& m, const fs::path& dir, const std::string& key) {
     const bool table = m.has(key + "_format"), trees = m.has(key + "_count");
     if (!table && !trees) return load_raw(m, dir, key);
@@ -2474,9 +2481,12 @@ void unpack_uimage(const Bytes& data, const fs::path& dir) {
     // in the manifest (data_compression, data_level) for pack to make it again. `compression` above is the field of the header, which U-Boot
     // reads: pack writes it as it is here, and says when the stream it makes is not the one it names.
     {
-        const std::vector<DecodedComponent> parts = save_components(dir, {{&img.data, "data.bin"}});
+        const bool kernel = uboot_type_name(img.type) == "kernel" || uboot_type_name(img.type) == "kernel_noload";
+        // (a kernel: the device trees glued behind its stream are cut off first, as they are in a boot image -- data_dtb/entry<N>.dts)
+        const std::vector<DecodedComponent> parts = save_components(dir, {{&img.data, "data.bin", kernel}});
         record_component(m, "data", "data.bin", parts[0]);
-        if (uboot_type_name(img.type) == "kernel" || uboot_type_name(img.type) == "kernel_noload") save_kernel_info(dir, {kernel_for_info(parts[0], img.data)});
+        record_glued_trees(m, dir, "data", parts[0]);
+        if (kernel) save_kernel_info(dir, {kernel_for_info(parts[0], img.data, "data")});
     }
     // What lies behind the image (fill up to the size of a partition, a trailer): kept like the bytes around a boot image.
     const Envelope env = Envelope::capture(data, 0, img.consumed);
@@ -2924,7 +2934,8 @@ void unpack_elf_boot(const Bytes& data, const fs::path& dir) {
     m.set_u32("segment_count", static_cast<uint32_t>(img.segments.size()));
     const ElfNames names = elf_names(img.segments);
     std::vector<ComponentSource> segment_sources;
-    for (size_t i = 0; i < img.segments.size(); ++i) segment_sources.push_back({&img.segments[i].data, names.filename[i]});
+    // (the kernel segment: the device trees glued behind its stream are cut off first, as they are in a boot image -- kernel_dtb/entry<N>.dts)
+    for (size_t i = 0; i < img.segments.size(); ++i) segment_sources.push_back({&img.segments[i].data, names.filename[i], img.segments[i].role == "kernel"});
     auto segment_parts = save_components(dir, segment_sources);
     for (size_t i = 0; i < img.segments.size(); ++i) {
         auto& s = img.segments[i];
@@ -2934,6 +2945,7 @@ void unpack_elf_boot(const Bytes& data, const fs::path& dir) {
         m.set_addr(p + "_addr", s.addr);
         if (names.prefix[i] != p) m.set(p + "_prefix", names.prefix[i]);
         record_component(m, names.prefix[i], names.filename[i], segment_parts[i]);
+        record_glued_trees(m, dir, names.prefix[i], segment_parts[i]);
     }
     std::vector<TreeJob> tree_jobs;
     for (size_t i = 0; i < img.segments.size(); ++i)
@@ -2942,7 +2954,7 @@ void unpack_elf_boot(const Bytes& data, const fs::path& dir) {
     {
         std::vector<KernelForInfo> kernels;
         for (size_t i = 0; i < img.segments.size(); ++i)
-            if (img.segments[i].role == "kernel") kernels.push_back(kernel_for_info(segment_parts[i], img.segments[i].data));
+            if (img.segments[i].role == "kernel") kernels.push_back(kernel_for_info(segment_parts[i], img.segments[i].data, names.prefix[i]));
         save_kernel_info(dir, kernels);
     }
     if (img.layout) {
@@ -3043,6 +3055,8 @@ void unpack_krnl(const Bytes& host, const fs::path& dir) {
     m.set("type", "krnl");
     DecodedComponent part = decode_component(img.payload, "payload");
     const bool ramdisk = part.plain.size() < 5 || std::memcmp(part.plain.data(), "07070", 5) == 0;  // (an empty one is a ramdisk)
+    // A kernel with device trees glued behind its stream (`Image.gz-dtb`) has them cut off first, as in a boot image: kernel_dtb/entry<N>.dts.
+    if (!ramdisk && kernel::find_appended_trees(part.stored(img.payload))) part = decode_component(img.payload, "payload", /*strip_mtk=*/true, /*cut_trees=*/true);
     const std::string prefix = ramdisk ? "ramdisk" : "kernel";
     const std::string filename = ramdisk ? "ramdisk.cpio" : "kernel";
     if (part.present) {
@@ -3050,6 +3064,7 @@ void unpack_krnl(const Bytes& host, const fs::path& dir) {
         write_file(dir / filename, part.plain);
         write_file(dir / ".abr_raw" / (filename + ".raw"), part.stored(img.payload));
         record_component(m, prefix, filename, part);
+        record_glued_trees(m, dir, prefix, part);
         if (ramdisk) save_ramdisk_trees(m, dir, {{"ramdisk", "ramdisk.cpio", &part}});
         else save_kernel_info(dir, {kernel_for_info(part, img.payload)});
     }
@@ -6928,7 +6943,7 @@ void usage(std::ostream& os, int columns) {
               "ramdisk.cpio (exactly what the image held) and, when it can be one, the folder ramdisk/ with ramdisk.meta (owners, modes, "
               "order). Edit either; pack takes the one that changed (the folder, when both did).");
     os << "\n";
-    paragraph("A kernel is looked into as far as it goes: the device trees behind it are sources (kernel_dtb/*.dts), and what the kernel says "
+    paragraph("A kernel is looked into as far as it goes: the device trees behind it are sources (kernel_dtb/*.dts; data_dtb/*.dts in a uImage), and what the kernel says "
               "about itself is written to the folder kernel_info/ -- its symbol table (kallsyms.txt), build configuration (config), initramfs, "
               "certificates and keys, the files linked into it, the version and the build, all told in summary.txt. That folder is "
               "information only: pack never reads it. `unpack --no-kernel-info` leaves it out.");

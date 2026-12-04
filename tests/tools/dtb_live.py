@@ -8,6 +8,9 @@ the zeros between them, the footer by its fields) and, for the footers, by avbto
           rule (kept one by one), a gap of bytes that are not zeros (the trees end there, the rest is a trailer), gaps and an alignment a person wrote
   footer  a hash footer without a signature, one signed with a key whose private half is in keys/, one signed with a key that abr does not have (signed with
           its test key, with a warning), a tree that does not fit the partition (refused)
+  kernels the trees glued behind the stream of the kernel of a uImage, of a Sony ELF image and of a Rockchip KRNL image (`Image.gz-dtb`, as in a boot
+          image): a source for each tree in data_dtb/ or kernel_dtb/, the kernel file without them, an untouched pack that is the image, an edited tree or
+          kernel that is in the image, the keys taken out
   fields  the `dt` and the `second` of a boot image that hold a dtb (one tree, several, at an alignment, with gaps and a trailer): a source for each tree in
           dt/ and second/, an untouched pack that is the image, an edited source that is in the image, the manifest a person edits by hand (a tree added,
           a file instead of the trees, keys that contradict one another), a tree that abr cannot read, and the `info` line that counts the trees
@@ -596,8 +599,117 @@ with live.section('3. the dt and the second of a boot image'):
     rc, text = live.run("info", "-i", vimg)
     live.check(rc == 0 and re.search(r"^dtb:\s+%d bytes \(2 device trees" % len(C + D), text, re.M) is not None, "vendor_boot: info counts the trees of the dtb", text[:700])
 
-# ====================================================================================================================== 4. damaged images
-with live.section('4. damaged images'):
+# =========================================================================================================== 4. the kernels of other containers
+KERNEL_IMAGES = []
+with live.section('4. the trees glued behind the kernel of a uImage, a Sony ELF image and a Rockchip KRNL image'):
+    import zlib
+
+    import elf_tool
+    import krnl_tool
+
+    STREAM_RAW = fx.blob(6000)
+    PLAIN_GZ = fx.blob(5000)
+    STREAM_GZ = fx.gz(PLAIN_GZ)
+    RD_GZ = fx.gz(fx.blob(1500))
+
+    def uimage_field(img):
+        """The data of a uImage, by a reader written here: the header's size, and both CRC-32s must hold."""
+        magic, hcrc, _stamp, size, _load, _entry, dcrc = struct.unpack_from(">7I", img, 0)
+        data = img[64:64 + size]
+        header = img[:4] + b"\0\0\0\0" + img[8:64]
+        ok = magic == 0x27051956 and len(data) == size and zlib.crc32(data) == dcrc and zlib.crc32(header) == hcrc
+        return data if ok else None
+
+    def elf_field(img):
+        return [sg["data"] for sg in elf_tool.read(img)[1] if sg["flags"] == 0][0]
+
+    def krnl_field(img):
+        size = struct.unpack_from("<I", img, 4)[0]
+        data = img[8:8 + size]
+        return data if img[:4] == b"KRNL" and struct.unpack_from("<I", img, 8 + size)[0] == krnl_tool.rkcrc32(data) else None
+
+    def krnl_build(field):
+        return b"KRNL" + struct.pack("<I", len(field)) + field + struct.pack("<I", krnl_tool.rkcrc32(field))
+
+    def elf_at(img):
+        return [sg["offset"] for sg in elf_tool.read(img)[1] if sg["flags"] == 0][0]
+
+    def kernel_case(name, build, field_of, field_at, prefix, kernel_file, stream, plain, gz=False):
+        """An image whose kernel field is `stream` (what a boot loader decodes) and the trees A, B, C behind it. `plain` is what the stream decodes to: the file
+        `kernel_file` that unpack makes of it."""
+        blob_bytes = build(stream + A + B + C)
+        img = live.path(name + ".img")
+        write(img, blob_bytes)
+        KERNEL_IMAGES.append((name, img))
+        rc, text = live.run("info", "-i", img)
+        rows = [(int(at, 16), int(size), i) for at, size, i in re.findall(r"^\s+0x([0-9a-f]+)\s+(\d+)\s+device tree (\d+)\s*$", text, re.M)]
+        first = field_at(blob_bytes) + len(stream)  # (the first tree is behind the stream, in the field that the container has at `field_at`)
+        want_rows = [(first, len(A), "0"), (first + len(A), len(B), "1"), (first + len(A) + len(B), len(C), "2")]
+        live.check(rc == 0 and rows == want_rows, name + ": the layout of info has a row for each of the three trees, at the offset where it is", text[-900:])
+        f = live.fresh(name + ".u")
+        rc, text = live.run("unpack", "-i", img, "-o", f)
+        if not live.check(rc == 0 and "byte-for-byte" in text, name + ": unpack, and the repack is identical", text[-500:]):
+            return
+        live.check(re.findall(r"device tree (\d+)\s+file %s_dtb/entry(\d+)\.dts" % prefix, text) == [("0", "0"), ("1", "1"), ("2", "2")],
+                   name + ": the layout of unpack names the source of each tree", text[-900:])
+        live.check(manifest_get(f, prefix + "_dtb_count") == "3" and read(os.path.join(f, kernel_file)) == plain,
+                   name + ": %s_dtb_count=3, and the file %s is the kernel without them" % (prefix, kernel_file))
+        live.check([compile_source(os.path.join(f, prefix + "_dtb", "entry%d.dts" % i)) for i in range(3)] == [A, B, C],
+                   name + ": dtc compiles each source to the tree that was glued")
+        # the summary of kernel_info/ names the folder that holds them (the one of this container, not always kernel_dtb/)
+        summary = read(os.path.join(f, "kernel_info", "summary.txt")).decode("utf-8", "replace") if os.path.exists(os.path.join(f, "kernel_info", "summary.txt")) else ""
+        live.check(("device trees glued behind it, %d bytes: %s_dtb/" % (len(A + B + C), prefix)) in summary,
+                   name + ": kernel_info/summary.txt names the folder %s_dtb/ for the trees" % prefix, summary[:500])
+        back, text = pack_of(f, name + ".back")
+        live.check(back == blob_bytes, name + ": an untouched pack is the image, byte for byte", text[-300:])
+        # an edit of a tree: it is in the image, behind the stream as it was, and the others are as they were
+        g = copy_of(f, name + ".tree")
+        write(os.path.join(g, prefix + "_dtb", "entry1.dts"), decompile(BIG))
+        out, text = pack_of(g, name + ".tree")
+        live.check(out is not None and field_of(out) == stream + A + BIG + C, name + ": an edited tree is in the image, the stream and the other trees as they were", text[-300:])
+        # an edit of the kernel: the stream is made again, and the trees are behind it
+        g = copy_of(f, name + ".kernel")
+        edited = bytes([plain[0] ^ 0xFF]) + plain[1:]
+        write(os.path.join(g, kernel_file), edited)
+        out, text = pack_of(g, name + ".kernel")
+        field = field_of(out) if out is not None else None
+        if gz:
+            d = zlib.decompressobj(31)
+            try:
+                got = d.decompress(field)
+                good = got == edited and d.unused_data == A + B + C
+            except Exception:
+                good = False
+        else:
+            good = field == edited + A + B + C
+        live.check(good, name + ": an edited kernel is in the image with the three trees behind it", text[-300:])
+        # without the keys there are no trees
+        g = copy_of(f, name + ".nokeys")
+        mpath = os.path.join(g, "manifest.txt")
+        write(mpath, b"".join(ln for ln in read(mpath).splitlines(True) if not ln.startswith(prefix.encode() + b"_dtb")))
+        out, text = pack_of(g, name + ".nokeys")
+        live.check(out is not None and field_of(out) == stream, name + ": without the %s_dtb keys the image has the stream alone" % prefix, text[-300:])
+
+    uimage_at = lambda img: 64  # noqa: E731
+    krnl_at = lambda img: 8  # noqa: E731
+    kernel_case("uimage_raw", lambda k: fx.uimage(k, "kernel", typ=2, comp=0), uimage_field, uimage_at, "data", "data.bin", STREAM_RAW, STREAM_RAW)
+    kernel_case("uimage_gzip", lambda k: fx.uimage(k, "kernel", typ=2, comp=1), uimage_field, uimage_at, "data", "data.bin", STREAM_GZ, PLAIN_GZ, gz=True)
+    kernel_case("elf_raw", lambda k: elf_tool.make([("kernel", 0x8000, k), ("ramdisk", 0x2000000, RD_GZ)]), elf_field, elf_at, "kernel", "kernel", STREAM_RAW, STREAM_RAW)
+    kernel_case("elf_gzip", lambda k: elf_tool.make([("kernel", 0x8000, k), ("ramdisk", 0x2000000, RD_GZ)]), elf_field, elf_at, "kernel", "kernel", STREAM_GZ, PLAIN_GZ, gz=True)
+    kernel_case("krnl_raw", krnl_build, krnl_field, krnl_at, "kernel", "kernel", STREAM_RAW, STREAM_RAW)
+    kernel_case("krnl_gzip", krnl_build, krnl_field, krnl_at, "kernel", "kernel", STREAM_GZ, PLAIN_GZ, gz=True)
+
+    # a uImage that is no kernel (a ramdisk image) keeps trees in its data as data: no tree is cut from it
+    rd = fx.uimage(STREAM_RAW + A + B + C, "ramdisk", typ=3, comp=0)
+    img = live.path("uimage_ramdisk.img")
+    write(img, rd)
+    f = live.fresh("uimage_ramdisk.u")
+    rc, text = live.run("unpack", "-i", img, "-o", f)
+    live.check(rc == 0 and manifest_get(f, "data_dtb_count") is None and not os.path.exists(os.path.join(f, "data_dtb")) and
+               read(os.path.join(f, "data.bin")) == STREAM_RAW + A + B + C, "uimage_ramdisk: the data of an image that is no kernel is one file", text[-400:])
+
+# ====================================================================================================================== 5. damaged images
+with live.section('5. damaged images'):
     runs = 0
     for name, path in (("aligned512", live.path("aligned512.dtb")), ("irregular", live.path("irregular.dtb")), ("junk", live.path("junk.dtb"))):
         runs += live.damaged(name, read(path), seed=20261116)
@@ -606,5 +718,7 @@ with live.section('4. damaged images'):
     for label, img in FIELD_IMAGES:
         if label in ("second_aligned16", "dt_four", "second_trailer", "both", "v2"):
             runs += live.damaged("field_" + label, read(img), seed=20261203)
+    for label, img in KERNEL_IMAGES:
+        runs += live.damaged("kernel_" + label, read(img), seed=20261204)
 print("damaged-image runs: %d" % runs)
 sys.exit(live.finish("dtb"))

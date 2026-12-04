@@ -893,8 +893,11 @@ declares the size of all of it): an edit of the kernel keeps the trees, an edit 
 the `kernel_dtb_*` keys has no trees. Trees are glued when from the first of them to the end of the kernel field there is nothing but trees
 (and the zeros between them) and a tail of 64 KiB at most, or zeros only; a tree inside a kernel, with code and data behind it, is not. Zeros
 between the end of the stream and the first tree stay in the copy of the kernel in `.abr_raw/`, so they are gone after an edit of the kernel.
-The kernels of the other containers (uImage, Rockchip, ChromeOS, ...) are not looked at for trees yet. The layout of `unpack` and `info` lists
-the trees as rows of the kernel.
+The same is done for the kernel of a **uImage** of type kernel (`data_dtb/entry<N>.dts`, `data_dtb_count`, `data_dtb<N>_file`; the file `data.bin` is the
+kernel without them), for the kernel segment of a **Sony ELF** image and for the kernel of a **Rockchip KRNL** image (`kernel_dtb/entry<N>.dts`, as in a boot
+image), each under the CRC and the size fields of its container, which `pack` writes again. A uImage that is no kernel (a ramdisk, a script) keeps what is
+behind its data as data. FIT images, Intel OSIP images and ChromeOS kernel partitions are not looked at for trees. The layout of `unpack` and `info` lists
+the trees as rows of the kernel, at the offset in the image where each one is.
 
 **A dtb in the `dt` or in the `second` of a boot image** (header versions 0 to 2; a vendor that has no `dtb` section puts the tree there, and the
 `dt` of a Qualcomm image is a QCDT table or this): a field that starts with a device tree is unpacked as the trees it is made of, as the `dtb` section is --
@@ -1617,7 +1620,9 @@ read what `abr` wrote with readers of their own. `livelib.py` is their harness: 
 - `qcdt_live.py` and `qcdt_check.py` (a judge of a QCDT table that shares no code with `abr`; the trees are made by `dtc`), and
   `dtb_live.py` (dtb partitions with gaps and with an AVB hash footer, which `avbtool verify_image` judges; and boot images that hold dtbs in the `dt`
   and the `second` -- one tree to four, at an alignment, with gaps and a trailer, edited, added to by hand, unreadable, refused where the manifest
-  contradicts itself -- read back by a reader written in the driver, with `dtc` as the judge of every source).
+  contradicts itself -- read back by a reader written in the driver, with `dtc` as the judge of every source; and the kernels of a uImage, a Sony ELF
+  image and a Rockchip KRNL image with three trees glued behind a raw stream and behind a gzip stream, whose size fields and CRCs are read back by
+  readers written in the driver, and the rows of the layout are checked at the offsets where the trees are).
 - `aml_live.py`: `AML_` containers of both versions and page sizes from 512 to 4096, written by the driver from the description of the format and
   read back by a reader that does what the u-boot of an Amlogic board does (it shares no code with `abr`; the trees are made by `dtc`),
   unpacked, edited (a tree that grows past a page, an id changed, an entry added, another page size, another version), refused where they

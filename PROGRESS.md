@@ -23,7 +23,7 @@ tools" below.
 | vbmeta (AVB): vbmeta.img, vbmeta_system.img, footer-on-other-partitions | **done + verified**, incl. RSA signing (images made by the real `avbtool` round-trip exactly; images `abr` re-signed pass `avbtool verify_image`) |
 | uboot: U-Boot legacy uImage | **done + verified** |
 | U-Boot FIT images (`mkimage -f`: `.itb`, `.fit`; the data in the tree, `-E`, `-E -B n`, `-E -p N`) | **done + verified** (1 Nov 2026) against the real `mkimage` and `dumpimage` (u-boot-tools 2025.10, run as oracles), `dtc` 1.7.0 and an independent Python reader (`tests/tools/fit_tool.py`, hashes with `hashlib`): `fit.its` plus a file for every image (a ramdisk also as a directory), an untouched FIT comes back byte for byte in all six layouts `mkimage` was run with (and signed with `-k`), a new kernel or an image put in is the file `mkimage` makes of the same text, the hash nodes of a changed image are made again (crc32, md5, sha1, sha256, sha384, sha512), signatures are kept and named when an edit makes them wrong; **no FIT image of a device has been tried**, and `abr` neither checks nor makes a signature, see "U-Boot FIT images" |
-| flattened device tree as a tree (`abr::fdt`) and as source text (`abr::dts`) | **done + verified** (31 Oct 2026, commit `57e8331`; the bytes behind a value 1 Nov): 51 device trees of real images and the blobs of `dtc` (`-@`, `-p`, `-V 16`) come back byte for byte, the ones that do not (a version 16 blob, NOP tokens, a property behind a subnode, ...) are said not to be canonical; see "U-Boot FIT images"; **abr's own device tree compiler** (`abr::dts`: the whole source language of `dtc` 1.7, same bytes as `dtc`) and the use of it for every device tree of every image (`abr::dtfile`), the trees glued behind a boot image's kernel too, 17-21 Nov 2026: see "Device trees as text"; the `dt` and `second` fields of a boot image that hold a dtb, 3 Dec 2026: see "Plain device trees in the `dt` and the `second`" |
+| flattened device tree as a tree (`abr::fdt`) and as source text (`abr::dts`) | **done + verified** (31 Oct 2026, commit `57e8331`; the bytes behind a value 1 Nov): 51 device trees of real images and the blobs of `dtc` (`-@`, `-p`, `-V 16`) come back byte for byte, the ones that do not (a version 16 blob, NOP tokens, a property behind a subnode, ...) are said not to be canonical; see "U-Boot FIT images"; **abr's own device tree compiler** (`abr::dts`: the whole source language of `dtc` 1.7, same bytes as `dtc`) and the use of it for every device tree of every image (`abr::dtfile`), the trees glued behind a boot image's kernel too, 17-21 Nov 2026: see "Device trees as text"; the `dt` and `second` fields of a boot image that hold a dtb, 3 Dec 2026: see "Plain device trees in the `dt` and the `second`"; the trees glued behind the kernel of a uImage, a Sony ELF image and a Rockchip KRNL image, 3 Dec 2026: see "Glued device trees behind the kernel of a uImage, a Sony ELF image and a Rockchip KRNL image" |
 | ELF boot images (Sony/Xperia `kernel.elf`) | **done + verified** against the real `elftool` (compiled, not vendored) and an independent Python tool and C++ writer: kernel / ramdisk (a directory) / `ipl` / `rpm` / command line by `p_flags`, positional roles for unflagged segments, ELF32 and ELF64; an image in elftool's layout is built from the manifest alone, any other layout (padding, another start of the data, own `e_entry`/OS-ABI/`p_align`/`p_memsz`/`p_paddr`, data in another order, empty segments) is kept and written back; 16 layouts in the CLI suite, 60,000+ unit checks; no real `kernel.elf` has been tried, see "Sony ELF boot images" |
 | Sony SIN containers v1-v3 (AIK: `sony_dump`) | **done + verified** against the real `sony_dump` (compiled from its source, not vendored: no licence file) and an independent Python tool: the container comes off and is never put back (AIK forgets it too), what is inside is unpacked as it is on its own; MMCF with `ADDR` / `LZ4A` parts (decoded on several threads when large), loader, data in front; damaged containers are refused with the reason; no real `.sin` has been tried, see "Sony SIN containers" |
 | Rockchip KRNL images (`kernel.img`, SDK `boot.img`) | **done + verified** against the real `rkcrc -k` (compiled, not vendored) and an independent Python tool: the payload (kernel, or a compressed cpio ramdisk -> `ramdisk.cpio` + `ramdisk/`), Rockchip's own CRC (polynomial 0x04C10DB7), partition fill, wrong stored CRC kept |
@@ -2429,7 +2429,8 @@ implementation inside `abr`.
   version 2 with a dtb section, the MediaTek header; the refusals), four deliberate breakages of the code each caught by the report that
   should catch it, and the 14 real images (13 byte for byte; an edit of a tree of one of them is repacked in 0.4 s with the kernel and the
   other trees unchanged).
-* **Not done**: the kernels of the other containers (uImage, Rockchip KRNL, OSIP, ChromeOS, Sony, FIT) are not looked at for glued trees; trees
+* **Not done**: the kernels of FIT, OSIP and ChromeOS images are not looked at for glued trees (those of a uImage, a Sony ELF image and a Rockchip KRNL image are,
+  since 3 Dec: see "Glued device trees behind the kernel of a uImage, a Sony ELF image and a Rockchip KRNL image"); trees
   inside a compressed stream are not found; zeros between the stream and the first tree stay in the raw copy and go when the kernel is edited;
   a last tree that is cut short turns the whole search off (the kernel is left whole, as before). Other things in a boot image that are
   trees in disguise: Amlogic's `AML_` container in `second` is done (see below); plain trees in the `dt` and `second` fields of a boot image: done on 3 Dec (see "Plain device trees in the `dt` and the `second`").
@@ -2640,13 +2641,37 @@ holds a dtb -- one tree, or several one behind the other -- was unpacked into a 
   ASan + UBSan; the unit groups `layout`, `qcdt`, `aml` and the drivers `qcdt_live.py`, `aml_live.py` are as they were; of the real images ten unpack and come back byte for byte, the eleventh
   is an ext4 file system, as before.
 * **Not done**: none of the real images has a plain tree in `dt` or `second` (the real `dt` is QCDT, the real `second` is `AML_`), so this is judged on images that the driver builds;
-  the kernels of the other containers (uImage, KRNL, OSIP, ChromeOS, Sony, FIT) are still not looked at for glued trees.
+  the glued trees behind the kernels of a uImage, a Sony ELF image and a KRNL image are the next section; those of FIT, OSIP and ChromeOS images are still not looked at.
+
+## Glued device trees behind the kernel of a uImage, a Sony ELF image and a Rockchip KRNL image (done, 3 Dec 2026)
+
+The trees glued behind the stream of a boot image's kernel have been sources since 21 Nov (`kernel_dtb/`); the same kernels in the three other containers that `abr` unpacks
+(`Image.gz-dtb` as the data of a U-Boot legacy image, as the kernel segment of a Sony ELF boot image, as the payload of a Rockchip `KRNL` image) were a file with the trees stuck to its end.
+
+* **What it does** (`src/main.cpp`, `src/layout.cpp`): the kernel goes through the machinery of the boot image (`decode_component` with the cut, `record_component`, and the new `record_glued_trees`,
+  which saves the trees as `<prefix>_dtb/entry<N>.dts` with `save_tree_section`; `load_component` already put `<prefix>_dtb_*` trees behind the stream for any prefix). The data of a uImage of type
+  `kernel` or `kernel_noload` has the prefix `data` (`data_dtb/entry<N>.dts`, `data_dtb_count`, `data_dtb<N>_file`; the file `data.bin` is the kernel without them), the kernel segment of an ELF image
+  the prefix of the segment (`kernel_dtb/`), the payload of a KRNL image that is no ramdisk `kernel` (`kernel_dtb/`). A uImage of another type, the other segments of an ELF image and the ramdisk of a
+  KRNL image keep what is behind the data as data. `pack` puts the trees behind the stream before the sizes and checksums of the container are made (the two CRC-32 of a uImage, the segment sizes of the ELF
+  image, the size and the Rockchip CRC of KRNL); an untouched pack is the image byte for byte. The layout of `unpack` and `info` has a row for each tree, at the offset in the image where the tree is
+  (`data_dtb` at 64 + where the trees start; the file offset of the segment + ...; KRNL at 8 + ...); the first lines of `kernel_info/summary.txt` name the folder of the container (`data_dtb/` for a uImage).
+* **Verified by**: `dtb_live.py` (section 4; 1339 checks in the driver now, 926 damaged-image runs, with the images of the part before): a uImage, a Sony ELF image and a KRNL image, each with a raw
+  stream and a gzip stream and three trees of different sizes glued behind it; the image is read back by readers written in the driver (the two CRC-32 of the uImage, the segments by `elf_tool.read`, the
+  Rockchip CRC of KRNL), `dtc` compiles every source to the tree that was glued, an untouched pack is the image byte for byte, an edited tree goes into its place and the others stay as they were, an edited
+  kernel is a new stream with the trees behind it (the real decompressor of Python reads the gzip stream and finds the trees as the bytes that follow it), a manifest without the `_dtb` keys has no
+  trees, the rows of the layout are checked at the offsets where the trees are, the summary of `kernel_info/` names the folder of the container, and a uImage that is a ramdisk keeps its data as one file.
+  Twelve changes made on purpose to the code (for each of the three containers: the kernel not cut, the trees not recorded, no row for the trees in the layout; the wrong key of the rows of a uImage, the wrong
+  offset of the rows of an ELF image, the folder in the summary always `kernel_dtb/`), each noticed by the driver (one was not, until the rows of the layout had their offsets checked, and the last one is
+  noticed since the summary has its check). Built with clang 20 and g++ 14 without a warning, the driver is clean under ASan + UBSan; the unit groups `layout`, `legacy`, `kernel` and `kinfo` and the
+  driver `kinfo_live.py` (2619 checks) are as they were.
+* **Not done**: there is no real uImage, Sony ELF image or KRNL image with glued trees at hand (the real kernels with trees are the ones in boot images, which part one of this work already covers), so
+  this is judged on images that the driver builds; the kernels of FIT, Intel OSIP and ChromeOS images are not looked at for glued trees.
 
 ## Next steps (in order)
 
 1. The user's requests of 17 Nov 2026, in this order (one commit per step; narrow checks while they are built, then the one full run):
    a. **The device trees as text wherever they are** -- done, the trees glued to the kernel of a boot image too (see "Device trees as
-      text"); what is left of it (the kernels of the other containers) is part of step b; Amlogic's `AML_` container in `second` is done, and
+      text"); so are the kernels of a uImage, a Sony ELF image and a KRNL image (3 Dec); what is left of it (the kernels of FIT, OSIP and ChromeOS images) is part of step b; Amlogic's `AML_` container in `second` is done, and
       so are plain trees in the `dt` and `second` fields of a boot image (3 Dec).
    b. **Deeper than the first layer** for everything that has more inside it (the kernel, and what else `unpack` leaves as a file that a person
       cannot read or edit).

@@ -227,6 +227,11 @@ Layout uimage(const UImage& img) {
         Region& r = l.add("data", "data", kUimageHeaderSize, img.data.size(), 0, "");
         r.codec = codec_of(img.data);
         if (r.codec.empty() && img.comp != 0) r.note = "compression " + uboot_comp_name(img.comp) + " says the header";
+        // The device trees glued behind the stream of a kernel (`Image.gz-dtb`): the rows of a section of trees, from where the first begins.
+        const std::string type = uboot_type_name(img.type);
+        if (type == "kernel" || type == "kernel_noload")
+            if (const auto glued = kernel::find_appended_trees(img.data))
+                tree_section(l, Bytes(img.data.begin() + static_cast<std::ptrdiff_t>(glued->start), img.data.end()), kUimageHeaderSize + glued->start, 1, "data_dtb");
     }
     l.size = img.consumed;
     return l;
@@ -364,6 +369,10 @@ Layout elf_boot(const legacy::ElfBootImage& img, const Bytes& d, const std::vect
         Region& r = l.add("segment " + std::to_string(i) + " (" + s.role + ")", i < keys.size() ? keys[i] : std::string(), off, filesz, 0,
                           "address " + hex(s.addr) + (s.flags ? ", flags " + hex(s.flags) : std::string()));
         r.codec = codec_at(d, off, filesz);
+        // The device trees glued behind the stream of the kernel (`Image.gz-dtb`): rows of a section of trees, from where the first begins.
+        if (s.role == "kernel" && i < keys.size() && !keys[i].empty())
+            if (const auto glued = kernel::find_appended_trees(s.data))
+                tree_section(l, Bytes(s.data.begin() + static_cast<std::ptrdiff_t>(glued->start), s.data.end()), off + glued->start, 1, keys[i] + "_dtb");
     }
     return l;
 }
@@ -375,6 +384,10 @@ Layout krnl(const legacy::KrnlImage& img, const std::string& key) {
     if (!img.payload.empty()) {
         Region& r = l.add("payload", key, legacy::kKrnlHeaderSize, img.payload.size());
         r.codec = codec_of(img.payload);
+        // The device trees glued behind the stream of a kernel (`Image.gz-dtb`): the rows of a section of trees, from where the first begins.
+        if (key == "kernel")
+            if (const auto glued = kernel::find_appended_trees(img.payload))
+                tree_section(l, Bytes(img.payload.begin() + static_cast<std::ptrdiff_t>(glued->start), img.payload.end()), legacy::kKrnlHeaderSize + glued->start, 1, "kernel_dtb");
     }
     l.add("CRC", "", legacy::kKrnlHeaderSize + img.payload.size(), legacy::kKrnlTrailerSize, 0,
           img.crc_ok ? "Rockchip CRC-32 " + hex(img.crc) + ", the payload's" : "Rockchip CRC-32 " + hex(img.crc) + ", NOT the payload's");
