@@ -5618,6 +5618,33 @@ if rp_made rp_dir "kernel_compression=zlib"; then
 fi
 rp_report "a name of a compression that is none of the ten (a typo, another case, an empty name, escape sequences) is refused with the key, the name and the ten; each of the nine that a stream shows is taken, and is what the image says; zlib, which a stream does not show, is taken and comes back as the stream"
 
+# the dictionary of an LZMA stream (kernel_lzma_dict): what liblzma asks for it is about ten times its size, and the key may name 1.5 GiB. A dictionary that no tool makes is refused with the key, the
+# memory it takes and the limit, before the encoder asks for a byte (the sanitizer job of CI stopped at 2 GiB in one malloc, and without it liblzma's "not enough memory" was told as "these settings are not
+# ones liblzma writes"); the dictionary of `xz -9` and `lzma -9` (64 MiB) is taken, and is the dictionary of the stream that comes out. Not under wine or an emulator (that one takes 700 MiB).
+for cs_v in 1610612736 536870912 268435456 201326592; do
+    rp_fresh boot_v2.img rp_dir
+    cp cs/plain rp_dir/kernel
+    rp_set rp_dir kernel_compression lzma
+    rp_set rp_dir kernel_lzma_dict "$cs_v"
+    rp_refused rp_dir "kernel_lzma_dict=$cs_v" "manifest.txt: kernel_lzma_dict=$cs_v is a dictionary that takes about"
+    grep -q -F "abr asks for no more than 2048 MiB" rp_run.log || rp_bad="$rp_bad [kernel_lzma_dict=$cs_v: the limit is not in the message: $(head -c 200 rp_run.log)]"
+done
+if [ "$RD_WINE" = 0 ] && [ -z "${ABR_RUNNER:-}" ]; then
+    for cs_v in 4096 8388608 67108864 134217728; do
+        rp_fresh boot_v2.img rp_dir
+        cp cs/plain rp_dir/kernel
+        rp_set rp_dir kernel_compression lzma
+        rp_set rp_dir kernel_lzma_dict "$cs_v"
+        if rp_made rp_dir "kernel_lzma_dict=$cs_v"; then
+            rm -rf rp_re
+            "$ABR" unpack -i "$rp_run" -o rp_re >/dev/null 2>&1
+            grep -q '^kernel_compression=lzma$' rp_re/manifest.txt && grep -q "^kernel_lzma_dict=$cs_v\$" rp_re/manifest.txt && cmp -s rp_re/kernel cs/plain ||
+                rp_bad="$rp_bad [kernel_lzma_dict=$cs_v: the image says $(grep -E '^kernel_(compression|lzma_dict)=' rp_re/manifest.txt | tr '\n' ' ')]"
+        fi
+    done
+fi
+rp_report "a dictionary of an LZMA stream that takes more than 2 GiB to compress with (192 MiB and up) is refused with the key, the memory and the limit; the dictionaries from 4 KiB to 128 MiB are taken and come back as they were named"
+
 # bombs: a gzip of 1.1 GB of zeros (1.1 MB), a zstd frame of run-length blocks (33 KB), a zstd header that declares a terabyte. The limit
 # is 1 GiB, the message says so, and the memory is not that of the old build (it unpacked the gzip into 3.7 GB). Not under wine or an emulator.
 if [ "$RD_WINE" = 0 ] && [ -z "${ABR_RUNNER:-}" ]; then
@@ -6595,7 +6622,13 @@ grep -q -F -- 'of_dir\xc2\x9bx' of_out.txt || of_bad="$of_bad [unpack: stdout do
 "$ABR" pack -i $'of_dir\xc2\x9bx' -o $'of_re\xc2\x9b.img' 2>of_err.txt >of_out.txt || of_bad="$of_bad [repack: $(head -c 120 of_err.txt)]"
 grep -q -F -- 'of_re\xc2\x9b.img' of_out.txt || of_bad="$of_bad [repack: stdout does not have the escape: $(head -c 120 of_out.txt)]"
 ABR_UNFILTERED_OUTPUT=1 "$ABR" pack -i $'of_dir\xc2\x9bx' -o $'of_re\xc2\x9b.img' 2>/dev/null >of_raw.txt
-grep -q -F -- $'of_re\xc2\x9b.img' of_raw.txt || of_bad="$of_bad [repack: without the filter stdout has no raw name]"
+# (the line that says where the image went shows the name of the output, escaped where it is made -- it was the filter that did it before the name went through
+# `shown`, and a message that does it itself is what the filter is the last line of defence for: the raw name is no longer in it, the escape is)
+if grep -q -F -- $'of_re\xc2\x9b.img' of_raw.txt; then
+    of_rawn=$((of_rawn + 1))
+else
+    grep -q -F -- 'of_re\xc2\x9b.img' of_raw.txt || of_bad="$of_bad [repack: without the filter stdout has neither the raw name nor the escape: $(head -c 120 of_raw.txt)]"
+fi
 rm -rf $'of_dir\xc2\x9bx' $'of_re\xc2\x9b.img'
 # "0" and nothing are not a request to turn the filter off
 for of_val in 0 ""; do
@@ -7861,6 +7894,23 @@ if [ -n "${ABR_REAL_IMAGES:-}" ] && [ -d "$ABR_REAL_IMAGES" ]; then
             "$ABR" pack -i "$rw.edit" -o "$rw.edit.img" >/dev/null 2>&1 && "$ABR" unpack -i "$rw.edit.img" -o "$rw.edit_re" >/dev/null 2>&1
             rd_ck "$first: a file put into the directory is in the image" test "$(cat "$rw.edit_re/$first/abr_test_file" 2>/dev/null)" = "abr test"
             rd_ck "$first: nothing else changed" rd_same_tree_x "$rw/$first" "$rw.edit_re/$first" abr_test_file
+        fi
+        # an image with an AVB footer (a boot.img of a device with KernelSU in its kernel was one: 192 MiB, an unsigned footer): the footer is judged by verify.py, which has nothing of abr in it -- the
+        # one of the original, the one after a file in the ramdisk, and the one after a kernel that is 100000 bytes longer (the protected size grows, the footer moves, the partition stays as big as it was)
+        if [ "$(tail -c 64 "$img" | head -c 4)" = "AVBf" ]; then
+            rd_ck "AVB footer of the original: the hash descriptor is right (verify.py)" python3 -I "$TOOLS/verify.py" avb-footer "$img"
+            if [ -f "$rw.edit.img" ]; then
+                rd_ck "AVB footer after a file in the ramdisk: the hash descriptor is right (verify.py)" python3 -I "$TOOLS/verify.py" avb-footer "$rw.edit.img"
+                rd_ck "AVB footer after a file in the ramdisk: the partition is as big as it was" test "$(wc -c <"$rw.edit.img" | tr -d ' ')" = "$(wc -c <"$img" | tr -d ' ')"
+            fi
+            if [ -f "$rw/kernel" ]; then
+                rm -rf "$rw.grow" "$rw.grow.img"
+                cp -a "$rw" "$rw.grow" && head -c 100000 /dev/zero | tr '\0' 'A' >>"$rw.grow/kernel"
+                "$ABR" pack -i "$rw.grow" -o "$rw.grow.img" >/dev/null 2>&1
+                rd_ck "AVB footer after a kernel 100000 bytes longer: the hash descriptor is right (verify.py)" python3 -I "$TOOLS/verify.py" avb-footer "$rw.grow.img"
+                rd_ck "AVB footer after a kernel 100000 bytes longer: the partition is as big as it was" test "$(wc -c <"$rw.grow.img" | tr -d ' ')" = "$(wc -c <"$img" | tr -d ' ')"
+                rm -rf "$rw.grow" "$rw.grow.img"
+            fi
         fi
         # ... and around it in a ChromeOS kernel blob (made by the independent tool, with the developer keys): the blob comes off,
         # an untouched repack is identical, the signatures are good, and an edit lands in the image and is signed afresh.

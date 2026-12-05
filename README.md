@@ -1053,8 +1053,11 @@ KernelSU are **not** told: the image does not hold them as a value, and a number
 
 What it cannot know: that a patched image is the one that boots, that a device whose images are clean is not rooted another way (a root that a running
 system adds, an unlocked bootloader with a patched `vbmeta`, a module in another partition), or the version of Magisk. An image of a kind that has neither
-a ramdisk nor a kernel gets no `root:` line. **No image that was patched on a real phone by Magisk, KernelSU or APatch was at hand**, and none of the ten real
-images was rooted (none was told to be). The positive cases are built by the tests -- for Magisk from the commands of the `boot_patch.sh` that is inside the
+a ramdisk nor a kernel gets no `root:` line. **One image of a real device with a root was at hand: a `boot.img` with KernelSU built into its 4.19 kernel** (header v3, a
+kernel of 27 MiB that is not compressed, a gzip ramdisk, an unsigned AVB footer in a partition of 192 MiB; supplied on 5 December 2026). It is told as
+`KernelSU (built into the kernel)` with the strings of its kernel as the evidence (`/data/adb/ksud`, the SELinux label `ksu_file`, `/data/adb/ksu/.allowlist`, each at its
+offset), unpacks in about a second and is packed again to the same bytes. **No image that was patched by Magisk or APatch on a real phone was at hand**, and none of the
+other ten real images was rooted (none was told to be). The other positive cases are built by the tests -- for Magisk from the commands of the `boot_patch.sh` that is inside the
 real packages (v27.0, v28.1, v30.0), with the programs of those packages; for KernelPatch around the real `kpimg-android` files of the releases 0.10.7, 0.12.0, 0.13.0
 and 0.13.8, whose version and compile time `abr` has to give as the files say; for KernelSU from the layout that `ksud` writes -- and none of those tools was run
 (they are read as data).

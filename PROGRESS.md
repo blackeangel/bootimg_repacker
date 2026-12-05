@@ -52,7 +52,7 @@ tools" below.
 | QCDT (dtbTool's table) as trees + entries, and made from a folder of trees | **done + verified** (3 and 12-16 Nov 2026) against the real `dtbTool` (built from the Code Aurora source, run as a judge: 12 tables, the same bytes) and the table of one real boot image |
 | Amlogic's container of device trees (`AML_`: a `dtb` partition, or the `second` of the boot image of an Amlogic box) as trees + entries | **done + verified** (22 Nov 2026): the `second` of one real image (`TWRP Recovery Amlogic S9xx.img`: 2 trees) comes back byte for byte, judged by an independent Python writer and reader written after u-boot's `common/aml_dt.c`, `dtc`, and 22 + 12 deliberate breakages of the code; only containers that `abr` writes again byte for byte are taken apart; **no container is made from a folder of trees yet**, see "Amlogic's container of device trees" |
 | what a kernel says about itself, in a folder that `pack` never reads (`kernel_info/`: the build configuration, the symbol table, the initramfs built into it, the certificates and keys, the files linked into it -- the vDSO, device trees, compressed streams --, the banner, the `vermagic`) | **done + verified** (25 Nov 2026): 8 symbol tables and 3 configurations of real kernels (6 of the tables confirmed by the kernel itself), one real certificate judged by `openssl`, the vDSO of 5 kernels judged by `readelf`; a finder of the symbol table written after `scripts/kallsyms.c` (a matrix of 176 layouts in the unit group, 12 in the live driver); judged by `cpio`, `openssl`, `dtc`, `readelf` and `zlib`; a changed byte in each of 57 places of the folder and 12 deliberate breakages of the code are all noticed; see "`kernel_info/`" |
-| is the image rooted: Magisk, KernelSU, APatch (`unpack`: the line `root:` and `root_info.txt`; `info`: the line and what it rests on) | **done** (25 Nov - 3 Dec 2026): the three are looked for in every ramdisk and kernel by what their own tools test for (Magisk's three files, KernelSU's module / capsule / built-in symbols, KernelPatch's preset as `kptools` validates it); confirmed or traces only; the super key of APatch is never shown; **no image patched on a real phone was at hand** -- the positives are built from the real Magisk packages (their `boot_patch.sh` and programs) and the real `kpimg-android` files, none of which was run; the ten real images are told as not rooted |
+| is the image rooted: Magisk, KernelSU, APatch (`unpack`: the line `root:` and `root_info.txt`; `info`: the line and what it rests on) | **done** (25 Nov - 3 Dec 2026): the three are looked for in every ramdisk and kernel by what their own tools test for (Magisk's three files, KernelSU's module / capsule / built-in symbols, KernelPatch's preset as `kptools` validates it); confirmed or traces only; the super key of APatch is never shown; **one real image with a root was at hand (5 Dec 2026): a `boot.img` with KernelSU built into its 4.19 kernel**, told as such with its three strings and packed again to the same bytes; **no real Magisk- or APatch-patched image was at hand** -- those positives are built from the real Magisk packages (their `boot_patch.sh` and programs) and the real `kpimg-android` files, none of which was run; the other ten real images are told as not rooted |
 | `abr`'s own PNG reader and writer (no libpng) | **done + verified** against Pillow (and ImageMagick where present): every colour type and bit depth, interlaced |
 | FAT volumes and GPT files named (not unpacked) | **done** (12 Nov 2026), recognition only |
 | what reaches a terminal from the tables of an image (picture names, certificate subjects, ...) | **done** (15 Nov 2026): the cells of the layout table are escaped; unit and live regression tests; sanitizer fuzz after the fix: 30 837 runs, nothing |
@@ -2666,6 +2666,77 @@ The trees glued behind the stream of a boot image's kernel have been sources sin
   driver `kinfo_live.py` (2619 checks) are as they were.
 * **Not done**: there is no real uImage, Sony ELF image or KRNL image with glued trees at hand (the real kernels with trees are the ones in boot images, which part one of this work already covers), so
   this is judged on images that the driver builds; the kernels of FIT, Intel OSIP and ChromeOS images are not looked at for glued trees.
+
+## What the CI of 25 Nov showed, and what the fuzzer found on the way (4-5 Dec 2026)
+
+The CI run 45538836538 (commit `4f140c9`) was red in two jobs; the other four were green. Looked at (the job logs, and the comments that the CI leaves on the commit; the artifact of the fuzzer
+could not be downloaded from the sandbox, so what it held was looked for again here):
+
+* **ASan job, the unit group `kernel`**: not a defect of `abr`. The test `test_find` took the first `at` bytes (20001 to 20013) of a kernel of 20000 bytes: a read of 1 to 13 bytes past the end of
+  its own vector, which ASan stopped. The test builds the longer stream with filler now. (The same group had passed with clang and g++ without ASan, which is why it was not seen before.)
+* **Windows job, one test of QCDT** (a source with a missing semicolon must say `bad.dts:`): a message that names a path of Windows said `"dir\\bad.dts": line 3`: `quote_shown`, which makes what a
+  message shows of a name, put a text with a backslash in quotes and doubled it, as `quote` has to for a file. That is no fault of the test: a Windows user cannot copy a path out of such a message.
+  `quote_shown` leaves a backslash alone now (a text that is in quotes for another reason has it doubled, as it must); `quote`, for what a file holds, is as it was. Unit tests in `manifest_test.cpp`.
+* **ASan job, `fuzz_repack.py`**: one finding in 5050 runs, `allocation-size-too-big` in `operator new`. It could not be seen again with the seeds and the random numbers of this sandbox (three campaigns,
+  one of them with the limit of ASan lowered to 1.1 GiB to see every large allocation: only legitimate ones, a 512 MiB buffer of the decompressors), so it was looked for in the code: every place
+  where a number of the manifest is multiplied into a size. It is the **splash image** (`repack_splash`): `picture<N>_blocks` is a number of 32 bits, 512 bytes a block, and where the picture is
+  coded again but the header was untouched, the data was padded to `blocks * 512` with no check -- `picture0_blocks=4294967295` asks for 2 TiB (`requested allocation size 0x1fffffffe00`, the
+  request of the old binary under ASan, as in the CI log; without ASan a `std::bad_alloc`, or a machine with much swap that tries). The same key had a second fault that the fuzzer of this sandbox
+  had found (`unknown-output`): in the branch that gives a picture back byte for byte, the number was written to the header as it was, so `picture0_blocks=6` for a picture of 37 blocks made an
+  image that `info` and `unpack` of abr refuse ("the stream ends in a packet"). Fixed: a picture that is as it was cannot name fewer blocks than its data takes (0 stays allowed for the single
+  picture: the images of Qualcomm's own say 0), the padding is made after the sum of what it makes is known (more than 1 GiB, the limit of every image of abr, is refused in words, naming the key),
+  and the image is read again with the parser that `unpack` uses before it is written (`qc_problem`), so that a number that these checks do not know cannot make an image that abr refuses. No test
+  had ever written a number into a `_blocks` key: `splash_live.py` has a section 5 now (8 targeted checks of the two finds, and 458 packs with 15 numbers for the first and the last picture of
+  every image of Qualcomm's form, with the raw copies kept and dropped and the flag `last_padded` as it was and turned over: what is taken is read again by `info` and `unpack`, what is not says why
+  and leaves no image). On the binary from before the change 45 of those checks fail (the two finds, and the same for 1 to 12 blocks of a picture of 37), on the new one none.
+* **ASan job, the same search, a second place**: `<prefix>_lzma_dict`, the dictionary of an LZMA stream that the manifest names (up to 1.5 GiB, the greatest that a header may hold). liblzma asks for the
+  memory of a dictionary when the encoder starts, about ten times its size -- 16 GiB for 1.5 GiB, and 2.25 GiB in the first `malloc` alone -- before it has looked at a byte of the data. The sanitizer stops
+  that at 2 GiB; a machine without it said `lzma alone (en|de)coder init failed: rc=5 (these settings are not ones liblzma writes)`, when rc 5 is "not enough memory". Now `lzma_alone_memory` (liblzma's
+  own `lzma_raw_encoder_memusage`) says what the settings take before anything is asked, and more than 2 GiB (`kMaxLzmaEncoderMemory`) is refused with the key, the memory and the limit, in `abr` and
+  in the library function (a dictionary of 192 MiB takes 2081 MiB and is refused; 128 MiB takes about 1.4 GiB and is taken; 64 MiB, the greatest that `xz -9` and `lzma -9` use, takes about 700 MiB);
+  `LZMA_MEM_ERROR` is told as what it is. No test had ever named a dictionary: a unit check in `levels` and a block of the matrix (four sizes refused, four taken and read back from the stream, the
+  last four not under wine or an emulator).
+* **The fuzzer again, with the parameters of the CI, on the sanitizer build that has the fixes** (`--iterations 2 --time-limit 900 --timeout 120 --jobs 2`, clang-20 with
+  `-fsanitize=address,undefined`; the CI builds the same with g++-14): 1306 seeds (16 larger than 16 MiB skipped), 1071 unpacked, 2139 damaged directories, **5321 runs of abr, 0 findings**;
+  `repack` took 953 of them and refused 1186 (each refusal said why in words; the most frequent are listed at the end of the log), 479 images were unpacked and repacked again. The CI run that
+  found the splash number had 5050 runs and one finding.
+
+What the fuzzer found when it was run again here:
+
+* **`fuzz_repack.py` died with a finding in its hands.** A name that a mutator makes can hold a byte that is no UTF-8; `os.fsdecode` makes a surrogate of it, which the text file of the finding could
+  not take (`UnicodeEncodeError`), and the whole campaign stopped. The finding is written with the escape now.
+* **A name from the command line reached the terminal as it was** (the finding that stopped the campaign): the line `packed boot -> <the -o path>`, the title `layout of <name>`, `file:   <the -i path>` of
+  `info`, `unpacked ... -> <folder>/`, `kernel_info: ... -> <folder>/kernel_info/`, `root: ... -> <folder>/root_info.txt`, and a few messages that name a file by the path (`read ... is not there`,
+  `elf_layout_sizes does not fit ...`, `<the -i path>: <what the file is>`). The output filter that is on for a terminal hid it; the fuzzer runs without the filter to find what a message forgot.
+  All of them are shown (`shown()`) now.
+* **A name made a line of the manifest.** The header comment of every `manifest.txt` (`# abr boot manifest -- edit then `abr pack -i <folder> -o out.img``) and the comment of the layout block
+  (`# layout of <the image> ...`) held the name of the folder or of the file as it was: a name with a line break in it (`two\nlines.img`) made the second half a line of its own in the manifest,
+  where a hand-made name such as `kernel_file=/etc/passwd` would be a key. All the 24 header comments go through `shown()` and the layout comment through `escape_for_terminal`.
+  A unit check (`layout_test.cpp`: every line of the manifest is a comment, a blank or a key that was there) and the section `names` of `console_live.py` (an escape sequence and a byte that is no UTF-8,
+  a line break, a C1 control, a backslash; `info`, `unpack` and `pack` with the output filter off, as the fuzzer runs; skipped under wine, where Windows has no such names). Noticed by 8 of the
+  checks on a build without the fixes and by none on the fixed one.
+* **Two tests of the suite that passed for the wrong reason.** `tests/run_tests.sh` held that "without the filter stdout has the raw name" of the `packed` line: it was the line that forgot to escape
+  that made the test pass; the test takes the escape as well now. And `kinfo_live.py` ran `zip`, `7z` and `ar` in the directory of what they pack with a path of the work directory that was relative
+  (`run_tests.sh` gives it so), so that the pieces "zip, deflate", "zip, stored", "zip, bzip2", "zip64" and "zip, LZMA (7z)" were left out with a note and, for LZMA, the section stopped; the paths are
+  absolute now, and those pieces are run.
+
+### What a real image showed (5 Dec 2026)
+
+A `boot.img` of a real device with KernelSU was supplied (`boot.7z`): 201,326,592 bytes, a whole partition of 192 MiB -- header v3, OS version 16.0.0, patch level 2026-07, a kernel of 28,655,640 bytes
+that is not compressed, a gzip ramdisk of 1,261,493 bytes (2,772,736 unpacked, level 6), an unsigned AVB footer that protects the first 29,925,376 bytes. It is the first image of its kind that `abr` has
+seen, and the first positive of the root detection that no test built.
+
+* **Root**: `info` and `unpack` tell `root: KernelSU (built into the kernel)` with the three strings of the kernel as the evidence (`/data/adb/ksud` at 0x1428980, `u:object_r:ksu_file:s0` at 0x12887d6,
+  `/data/adb/ksu/.allowlist` at 0x1201c98). `root_live.py` judges every real image whose kernel holds the first two strings by those strings themselves (one of eleven judged), and wants the line, the words
+  "built into the kernel" and the string with its place in `root_info.txt`. Still not seen: an image patched by Magisk or APatch on a real phone.
+* **Round trip**: unpack 1.3 s, pack 0.6 s, the image is **byte for byte** the one that was given; the hash check of the footer says OK. Three edits -- a file put into the ramdisk, one byte of the kernel
+  changed, a kernel 100000 bytes longer (the protected size goes to 30,023,680) -- each give a footer whose hash descriptor `verify.py avb-footer` (nothing of `abr` in it) finds right, and the partition
+  stays 192 MiB. The matrix does that now for every real image that has an AVB footer.
+* **`kernel_info/`**: the configuration (5198 options, `CONFIG_KALLSYMS=y`), the initramfs (3 entries), one certificate, two ELF files (the vDSOs). **No symbol table**: a scan that is not `abr`'s (no array of
+  offsets of the shape `kallsyms_offsets` has, no markers) finds none either, so the kernel was built, or later stripped, without it. What `summary.txt` said was "kernel built without CONFIG_KALLSYMS", which
+  the configuration printed above it contradicted; it says now that the configuration says `CONFIG_KALLSYMS=y` and that the table is not in the image or is in a form `abr` does not know. A unit check, and
+  `kinfo_live.py` scans the bytes of every real kernel for that array: to confirm a "none" and to show that the scan is not blind (it finds the array in the three real kernels that have a table of the
+  relative kind).
 
 ## Next steps (in order)
 
