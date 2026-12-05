@@ -58,7 +58,7 @@ tools" below.
 | what reaches a terminal from the tables of an image (picture names, certificate subjects, ...) | **done** (15 Nov 2026): the cells of the layout table are escaped; unit and live regression tests; sanitizer fuzz after the fix: 30 837 runs, nothing |
 | the judges are judged: every live driver fails against an `abr` that changes one byte of what `pack` or `unpack` wrote | **done** (16 Nov 2026): `tests/tools/sabotage_check.sh`; the driver of `kernel_info/` too (25 Nov 2026: a changed byte in each of 57 places of that folder) |
 | CMake: FetchContent-vendored static zlib/lz4/zstd/xz/bzip2 | **done + build-verified natively on Linux**, both the dynamic and the `-DABR_STATIC_BINARY=ON` fully-static configurations |
-| Test suite (`tests/run_tests.sh`) | **done**; the last complete run is the CI's run 44000758114 (commit `2cfef05`, 16 Nov): all six jobs green, 535 passed and 0 failed on x86-64 (g++-14 with all judges required, clang-20, ASan+UBSan with a fuzz run), 534 for arm64 under qemu-user. Since then: the console work of 17 Nov (unit groups `console` and `layout`, the live driver `console_live.py`: 118 checks) has been run on its own; the local full run of that day was cut short by a pause in the block of the real images (506 passed, 0 failed up to there). The whole matrix is run once more when the work of 17 Nov (device trees as text, the kernel) is done -- see "Next steps". CI runs the matrix (g++-14, clang-20, ASan+UBSan with a fuzz run, Windows under wine, arm64 under qemu-user, android-arm64) -- see Verification |
+| Test suite (`tests/run_tests.sh`) | **done + verified** (5 Dec 2026): the CI's run 47531556884 (commit `75cbe11`) is green on all six jobs -- 564 passed and 0 failed on x86-64 (g++-14 with every judge required, clang-20, ASan+UBSan with a fuzz run of 5782 runs and no finding), 563 for arm64 under qemu-user (1 skipped: the pseudo-terminal runs), 561 for Windows under wine (2 skipped: names with control characters, the pseudo-terminal runs); android-arm64 builds. The one full local run of the same sources (clang-20, `ABR_REAL_IMAGES` with 12 real files, no third-party root tools) says 553 passed and 0 failed -- see "Verification of this work (5 Dec 2026)" for what the two numbers differ by. CI runs the matrix (g++-14, clang-20, ASan+UBSan with a fuzz run, Windows under wine, arm64 under qemu-user, android-arm64) -- see Verification |
 | CMake cross toolchains (mingw-w64, Android NDK) | **done + verified** (mingw reproduced locally; NDK only provable via CI, see below) |
 | GitHub Actions static build matrix (linux-x86_64, windows-x86_64, android-arm64) | **done + verified**: run 35313499827, all 3 jobs green, all 3 static binaries produced as artifacts (abr-linux-x86_64, abr-windows-x86_64, abr-android-arm64) |
 
@@ -2738,6 +2738,21 @@ seen, and the first positive of the root detection that no test built.
   `kinfo_live.py` scans the bytes of every real kernel for that array: to confirm a "none" and to show that the scan is not blind (it finds the array in the three real kernels that have a table of the
   relative kind).
 
+### Verification of this work (5 Dec 2026)
+
+* **Narrow, on three builds while the fixes were made** (clang-20 with `-Wall -Wextra -Wpedantic -Werror`, g++-14, clang-20 with ASan+UBSan; 0 warnings on the first two): the unit groups `levels` (1332
+  checks), `kinfo` (6567), `kernel` (3083), `layout` (7841), `manifest` (522,866), `compression` (1810), `splash` (5650), `root` (79,485); the live drivers `splash_live` (2904 checks, also under ASan), `console_live`
+  (143), `dtb_live` (1339), `kinfo_live` (2644: 10 real kernels with a configuration, 6 symbol tables confirmed by an independent scan, 1 kernel with `CONFIG_KALLSYMS=y` and no table), `root_live` (875: 11 real images
+  judged, 9 with a ramdisk tree, 1 with KernelSU).
+* **The fuzzer, with the parameters of the CI**, on the sanitizer build with the fixes (here, 4-5 Dec: 5321 runs; in the CI run of 5 Dec: 2445 damaged directories, **5782 runs of abr, 0 findings**; `repack`
+  took 1019 and refused 1426, 495 images were unpacked and repacked again).
+* **The one full local run** (`tests/run_tests.sh` on the clang-20 build, `ABR_REAL_IMAGES` with 12 files, no `ABR_REAL_ROOT_TOOLS`): **553 passed, 0 failed**, 16 minutes on 2 cores. The real image of 192 MiB went through
+  the untouched repack, GNU cpio, the ChromeOS and Sony SIN wrappers, and the three AVB-footer checks by `verify.py`.
+* **The CI run 47531556884** (commit `75cbe11`): all six jobs green, the numbers are in the table above. Why the CI has 564 and the local run 553 (compared line by line, the CI's clang-20 job with the local log):
+  the CI has 3 comparisons with the third-party tools that the sandbox does not run (ChromeOS `futility --pack`, the developer keyblock of `vboot_reference`, the real `pxa-mkbootimg`), 19 checks that each judge named in
+  `ABR_REQUIRE_ORACLES` is there; the check of dtc runs on the test sources of dtc too (`dtc_live`: 1200 checks in the CI, 474 here, where those sources are not at hand). The local run has the 11 checks of the real
+  images (those are not in the repository). The local log names the judges it did without (`futility`, `sony_dump`, `elftool`; no real Magisk or KernelPatch).
+
 ## Next steps (in order)
 
 1. The user's requests of 17 Nov 2026, in this order (one commit per step; narrow checks while they are built, then the one full run):
@@ -2754,9 +2769,12 @@ seen, and the first positive of the root detection that no test built.
    write of the manifest block that `pack` rewrites.
 4. Not done, on purpose: CPIO odc/binary as trees and hard links, `loki patch`.
 
-CI status of the branch: the newest run is 44000758114 (commit `2cfef05`, 16 Nov): all six jobs green -- 535 passed and 0 failed on
-x86-64 (g++-14, clang-20, ASan+UBSan), 534 for arm64 under qemu-user; the console work of 17 Nov and what follows have had **no CI run**
-yet. Before it: 40763274252 (commit `ee11ff0`) had five jobs green and the fuzz step of the ASan job red (a `terminal` finding, fixed
+CI status of the branch: the newest run is 47531556884 (commit `75cbe11`, 5 Dec 2026): all six jobs green -- 564 passed and 0 failed on
+x86-64 (g++-14, clang-20, ASan+UBSan with a fuzz run of 5782 runs and no finding), 563 for arm64 under qemu-user (1 skipped), 561 for Windows under wine (2 skipped); android-arm64
+only builds. Before it: 45538836538 (commit `4f140c9`, 25 Nov) was red in two jobs -- the ASan+UBSan job (the unit group `kernel` read past its own vector; the fuzzer's
+`allocation-size-too-big`) and Windows (one QCDT message that showed a path with a doubled backslash), see "What the CI of 25 Nov showed"; 44457320265 (19 Nov) and 44227684664 (18 Nov) were green on
+all six jobs, 44186529977 (17 Nov) was red, and 44000758114 (commit `2cfef05`, 16 Nov) was green with 535 passed and 0 failed on x86-64, 534 for arm64 under qemu-user. Before those:
+40763274252 (commit `ee11ff0`) had five jobs green and the fuzz step of the ASan job red (a `terminal` finding, fixed
 in `501d515`); 40145515015 (commit `04d347c`, the bytes behind a uImage) was green on all **six** jobs: the
 annotations of the jobs say "462 passed, 0 failed" for linux g++-14, clang-20, the ASan+UBSan build and arm64 under qemu-user,
 "461 passed, 0 failed" for Windows under wine; android-arm64 only builds. The run before it, 40123468084 (commit `780f063`,
