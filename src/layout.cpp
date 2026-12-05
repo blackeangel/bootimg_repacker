@@ -1158,7 +1158,8 @@ bool write_manifest_block(const std::filesystem::path& path, const Layout& l, co
         }
         while (out.size() >= 2 && out[out.size() - 1] == '\n' && out[out.size() - 2] == '\n') out.pop_back();
         if (!out.empty() && out.back() != '\n') out += '\n';
-        out += "\n# layout of " + what + " -- information only, pack does not read these lines\n";
+        // (`what` can hold the name of a file that the user was given: a line break in it would add a line to the manifest, which is escaped like any text for a terminal)
+        out += "\n# layout of " + textquote::escape_for_terminal(what) + " -- information only, pack does not read these lines\n";
         for (const auto& [k, v] : manifest_lines(l)) out += k + "=" + v + "\n";
         write_file(path, reinterpret_cast<const uint8_t*>(out.data()), out.size());
         return true;

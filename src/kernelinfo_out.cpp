@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <fstream>
 #include <sstream>
+#include <string_view>
 
 #include "abr/archive.hpp"
 #include "abr/cpio.hpp"
@@ -159,6 +160,17 @@ bool is_ours(const fs::path& dir) {
 
 namespace {
 
+// Whether `line` is a line of the configuration, as it is written there (`CONFIG_KALLSYMS=y`).
+bool config_line(const Config& c, std::string_view line) {
+    for (size_t pos = 0; pos < c.text.size();) {
+        size_t eol = c.text.find('\n', pos);
+        if (eol == std::string::npos) eol = c.text.size();
+        if (std::string_view(c.text).substr(pos, eol - pos) == line) return true;
+        pos = eol + 1;
+    }
+    return false;
+}
+
 // The text of summary.txt. `folders` says what became of the folders of the archives of binaries/ (write() knows, after it has made them); without it
 // they are taken as made, which is what summary() says.
 std::string render_summary(const Report& r, const std::vector<Folder>* folders) {
@@ -206,7 +218,13 @@ std::string render_summary(const Report& r, const std::vector<Folder>* folders) 
 
     o << "\nSYMBOLS (kallsyms.txt)\n";
     if (!r.kallsyms) {
-        o << "  none found: no symbol table (kernel built without CONFIG_KALLSYMS, or one that has too few symbols to be told from other data)\n";
+        // (the configuration of a real kernel says CONFIG_KALLSYMS=y and the image has no table: a kernel of a custom build whose table was taken out of it. Said as it is,
+        // and not as "built without": the configuration above would contradict it)
+        if (r.config && config_line(*r.config, "CONFIG_KALLSYMS=y"))
+            o << "  none found: no symbol table, although the configuration says CONFIG_KALLSYMS=y (the table is not in this image, or it is in a form that abr does not know: it looks for the arrays of "
+                 "addresses, names and markers that scripts/kallsyms writes)\n";
+        else
+            o << "  none found: no symbol table (kernel built without CONFIG_KALLSYMS, or one that has too few symbols to be told from other data)\n";
     } else {
         const kallsyms::Table& t = *r.kallsyms;
         o << "  " << t.symbols.size() << " symbols; " << (t.big_endian ? "big" : "little") << " endian, " << t.address_size * 8 << "-bit addresses; ";

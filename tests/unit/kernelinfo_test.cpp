@@ -1272,6 +1272,13 @@ void test_config() {
     }
     EXPECT(r.embedded.empty());  // the stream of the configuration is the configuration, not a file of its own
 
+    // the configuration says CONFIG_KALLSYMS=y and the kernel has no table (a real kernel of a custom build is like that): the summary says both, and not "built without"
+    {
+        const std::string sum = kernelinfo::summary(r);
+        EXPECT(!r.kallsyms && sum.find("none found: no symbol table, although the configuration says CONFIG_KALLSYMS=y") != std::string::npos);
+        EXPECT(sum.find("kernel built without CONFIG_KALLSYMS") == std::string::npos);
+    }
+
     // what is not a configuration
     const Bytes no_config = compress(Codec::GZIP, text_bytes("this text has no options in it, and it is long enough to be a text\n"));
     Bytes bad_crc = gz;

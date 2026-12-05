@@ -83,8 +83,16 @@ struct LzmaAloneParams {
 // coder begins with. These streams come from the LZMA SDK, 7-Zip and `lzma`, and from the modem and boot images of phones.
 std::optional<LzmaAloneParams> lzma_alone_params(const Bytes& stored);
 
+// The most memory that abr lets the encoder of liblzma ask for. What a dictionary takes is about ten times its size (a hash table, and two links for every byte of it), and a
+// dictionary that a manifest names may be 1.5 GiB: the presets of xz take 674 MiB at the most (a dictionary of 64 MiB), and no tool that makes the streams of an image asks for more.
+inline constexpr uint64_t kMaxLzmaEncoderMemory = uint64_t{2} << 30;
+
+// The memory that the encoder of liblzma takes for these settings, in bytes; UINT64_MAX when liblzma takes none of them (the sum of lc and lp is more than 4, ...).
+uint64_t lzma_alone_memory(const LzmaAloneParams& params);
+
 // A "LZMA alone" stream of `data` with these settings (the size of the plain data is written as unknown and the stream ends with the end
-// marker, whatever `size_known` says: liblzma does not write the other kind, and every decoder reads this one).
+// marker, whatever `size_known` says: liblzma does not write the other kind, and every decoder reads this one). FormatError, before a byte of memory is asked for, when the
+// settings need more than kMaxLzmaEncoderMemory.
 Bytes lzma_alone_compress(const Bytes& data, const LzmaAloneParams& params);
 
 // Compresses `data` with `codec`. `level` is codec-specific; -1 selects

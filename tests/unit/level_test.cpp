@@ -266,6 +266,22 @@ void test_lzma_alone() {
         EXPECT(got && got->lc == want.lc && got->lp == want.lp && got->pb == want.pb && got->dict_size == want.dict_size);
         EXPECT(decompress(Codec::LZMA, stream) == data);
     }
+    // the memory of the encoder is that of its dictionary: 64 MiB (what `xz -9` and `lzma -9` use) takes about 700 MiB, which is allowed; 1.5 GiB, the greatest that the header of a stream
+    // may name, takes gigabytes at the start of the encoder, before a byte of the data is looked at: no tool makes such a stream, and abr says so instead of asking for them
+    // (a manifest that names such a dictionary was a request of 2.4 GiB in one malloc: the fuzzer of CI's sanitizer job stops at 2 GiB)
+    const uint64_t nine = lzma_alone_memory(LzmaAloneParams{3, 0, 2, 64u << 20, false});
+    EXPECT(nine > (400ull << 20) && nine < (900ull << 20) && nine < kMaxLzmaEncoderMemory);
+    const LzmaAloneParams huge{3, 0, 2, 0x60000000u, false};
+    EXPECT(lzma_alone_memory(huge) != UINT64_MAX && lzma_alone_memory(huge) > kMaxLzmaEncoderMemory);
+    bool refused = false;
+    try {
+        (void)lzma_alone_compress(data, huge);
+    } catch (const FormatError& e) {
+        refused = std::string(e.what()).find("1536 MiB takes about") != std::string::npos && std::string(e.what()).find("2048 MiB") != std::string::npos;
+    }
+    EXPECT(refused);
+    EXPECT(lzma_alone_memory(LzmaAloneParams{4, 4, 0, 1u << 20, false}) == UINT64_MAX);  // (the sum of lc and lp is more than 4: liblzma takes no such settings)
+    EXPECT(lzma_alone_memory(LzmaAloneParams{3, 0, 2, 4096, false}) < (4ull << 20));
     // a header that holds the size (an `lzma file` stream, or the modem of a phone): taken, with the size flag
     const auto known = lzma_alone_params(alone_header(0x5d, 0x01000000, 123456));
     EXPECT(known && known->size_known && known->dict_size == 0x01000000);

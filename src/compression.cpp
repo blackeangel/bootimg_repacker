@@ -476,6 +476,11 @@ Bytes lzma_stream_run(const Bytes& in, bool encode, size_t max_out = 0, const Lz
             opt.lp = params->lp;
             opt.pb = params->pb;
             opt.dict_size = params->dict_size;
+            // (liblzma asks for the memory of its dictionary when the encoder starts, before it has looked at a byte of the data)
+            const uint64_t need = lzma_alone_memory(*params);
+            if (need != UINT64_MAX && need > kMaxLzmaEncoderMemory)
+                fail("a dictionary of " + std::to_string(params->dict_size >> 20) + " MiB takes about " + std::to_string(need >> 20) + " MiB of memory to compress with, and abr asks for no more than " +
+                     std::to_string(kMaxLzmaEncoderMemory >> 20) + " MiB");
         }
         rc = lzma_alone_encoder(&strm, &opt);
     } else {
@@ -483,6 +488,7 @@ Bytes lzma_stream_run(const Bytes& in, bool encode, size_t max_out = 0, const Lz
     }
     if (rc != LZMA_OK) {
         lzma_end(&strm);
+        if (rc == LZMA_MEM_ERROR) fail(std::string("lzma alone ") + (encode ? "encoder" : "decoder") + ": not enough memory" + (params ? " for a dictionary of " + std::to_string(params->dict_size >> 20) + " MiB" : ""));
         fail("lzma alone (en|de)coder init failed: rc=" + std::to_string(rc) + (params ? " (these settings are not ones liblzma writes)" : ""));
     }
 
@@ -538,6 +544,17 @@ std::optional<LzmaAloneParams> lzma_alone_params(const Bytes& d) {
     if (p.size_known && size >= (uint64_t{1} << 38)) return std::nullopt;
     if (d[13] != 0) return std::nullopt;  // a range coder begins with a zero byte
     return p;
+}
+
+uint64_t lzma_alone_memory(const LzmaAloneParams& params) {
+    lzma_options_lzma opt;
+    if (lzma_lzma_preset(&opt, 6)) return UINT64_MAX;
+    opt.lc = params.lc;
+    opt.lp = params.lp;
+    opt.pb = params.pb;
+    opt.dict_size = params.dict_size;
+    const lzma_filter filters[] = {{LZMA_FILTER_LZMA1, &opt}, {LZMA_VLI_UNKNOWN, nullptr}};
+    return lzma_raw_encoder_memusage(filters);
 }
 
 Bytes lzma_alone_compress(const Bytes& data, const LzmaAloneParams& params) { return lzma_stream_run(data, /*encode=*/true, 0, &params); }

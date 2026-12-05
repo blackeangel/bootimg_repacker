@@ -83,7 +83,9 @@ std::string quote_impl(std::string_view s, bool quote_empty, bool for_terminal) 
         }
         ++i;
         switch (c) {
-            case '\\': body += "\\\\"; plain = false; break;
+            // (a backslash is a reason to quote what a file holds, which is read back by `unquote`; on a terminal it is not: a path of Windows is shown as
+            // it is, `dir\file.dts`, and not as `"dir\\file.dts"`. When the text is quoted for another reason, the backslash in it is doubled, as it has to be)
+            case '\\': body += "\\\\"; if (!for_terminal) plain = false; break;
             case '"': body += "\\\""; break;
             case '\n': body += "\\n"; plain = false; break;
             case '\t': body += "\\t"; plain = false; break;

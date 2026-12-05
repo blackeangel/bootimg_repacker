@@ -279,6 +279,13 @@ void test_quote_shown() {
     EXPECT(textquote::quote_shown("a\x1b[31m") == "\"a\\x1b[31m\"");                 // what quote() does stays
     EXPECT(textquote::quote_shown("end ") == "\"end \"");
     EXPECT(textquote::quote_shown("a\nb") == "\"a\\nb\"");
+    // a backslash alone is shown as it is (a path of Windows), and is doubled when the text is in quotes for another reason; `quote` (for a file) is as it was
+    EXPECT(textquote::quote_shown("C:\\Users\\me\\work\\bad.dts") == "C:\\Users\\me\\work\\bad.dts");
+    EXPECT(textquote::quote_shown("lv_qcdt_work/badsource\\bad.dts") == "lv_qcdt_work/badsource\\bad.dts");
+    EXPECT(textquote::quote_shown("\\") == "\\");
+    EXPECT(textquote::quote_shown("a\\b\x1b") == "\"a\\\\b\\x1b\"");
+    EXPECT(textquote::quote_shown("a\\ ") == "\"a\\\\ \"");  // (a blank at the end is a reason to quote)
+    EXPECT(textquote::quote("C:\\Users\\me", false) == "\"C:\\\\Users\\\\me\"");
     EXPECT(textquote::quote_shown("\xc3\xbc\n") == "\"\xc3\xbc\\n\"");  // UTF-8 inside quotes stays
     EXPECT(textquote::quote_shown("\xc3\xbc") == textquote::quote("\xc3\xbc", false));
 

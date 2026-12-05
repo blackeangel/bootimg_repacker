@@ -146,7 +146,8 @@ void test_find() {
     }
     // The tree starts at a place that is not a multiple of anything (the end of a stream).
     for (size_t at : {20001u, 20002u, 20003u, 20007u, 20013u}) {
-        Bytes d(kernel_bytes.begin(), kernel_bytes.begin() + static_cast<std::ptrdiff_t>(at));
+        Bytes d = kernel_bytes;
+        d.resize(at, 0xA5);  // (more of the stream, 1 to 13 bytes: the kernel has 20000 bytes only; reading `at` of them was an overflow that ASan found)
         append(d, tree(5, 4));
         const auto a = kernel::find_appended_trees(d);
         EXPECT(a && a->start == at && a->trees == 1 && a->consumed == d.size());

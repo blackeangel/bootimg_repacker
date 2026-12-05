@@ -25,7 +25,8 @@ std::string quote(std::string_view s, bool quote_empty);
 // `s` for a message that is shown on a terminal (`info`, a warning that names something an image holds): what `quote` makes of
 // it, and also the bytes from 0x80 on that are not well-formed UTF-8, as \xNN, and the C1 controls (U+0080-U+009F, in UTF-8 the
 // bytes C2 80 to C2 9F: a terminal in UTF-8 mode takes U+009B for the start of an escape sequence, as it takes ESC [) as \xC2\xNN.
-// What is left is text that a terminal only shows. `unquote` reads it back as the bytes it was made of.
+// What is left is text that a terminal only shows. `unquote` reads it back as the bytes it was made of. A backslash alone is no reason to
+// put the text in quotes here (`quote` does, for a file): a path of Windows is shown as it is, `dir\file.dts`, not as `"dir\\file.dts"`.
 std::string quote_shown(std::string_view s);
 
 // `s` as a line of a table that is only read shows it: the control characters (the tab and the line break too: they would break the

@@ -748,7 +748,7 @@ void save_kernel_info(const fs::path& dir, const std::vector<KernelForInfo>& ker
                 r.container = kernels[n].container;
                 analysed[n] = std::move(r);
                 kernelinfo::write(*analysed[n], where);
-                std::cout << folder << ": " << kernelinfo::one_line(*analysed[n]) << " -> " << where.generic_string() << "/\n";
+                std::cout << folder << ": " << kernelinfo::one_line(*analysed[n]) << " -> " << shown(where.generic_string() + "/") << "\n";
             } catch (const std::exception& e) {
                 fs::remove_all(where, ec);
                 note(std::string("the information about the kernel could not be written: ") + e.what());
@@ -791,7 +791,7 @@ void save_root_info(const fs::path& dir) {
                 try {
                     const std::string text = rootinfo::summary(g_root);
                     write_file(file, Bytes(text.begin(), text.end()));
-                    line += " -> " + file.generic_string();
+                    line += " -> " + shown(file.generic_string());
                 } catch (const std::exception& e) {
                     note(std::string("root_info.txt could not be written: ") + e.what());
                 }
@@ -1025,6 +1025,11 @@ Bytes load_component(const Manifest& m, const fs::path& dir, const std::string& 
             params.lp = static_cast<uint8_t>(m.get_int(prefix + "_lzma_lp", 0, 0, 4));
             params.pb = static_cast<uint8_t>(m.get_int(prefix + "_lzma_pb", 2, 0, 4));
             params.dict_size = static_cast<uint32_t>(m.get_int(prefix + "_lzma_dict", 8 << 20, 4096, 0x60000000));
+            // (the dictionary is up to 1.5 GiB, and what liblzma asks for it is ten times that: said here, with the key, before the encoder asks)
+            if (const uint64_t need = lzma_alone_memory(params); need != UINT64_MAX && need > kMaxLzmaEncoderMemory)
+                throw FormatError("manifest.txt: " + shown(prefix + "_lzma_dict=" + m.get(prefix + "_lzma_dict")) + " is a dictionary that takes about " + std::to_string(need >> 20) +
+                                  " MiB of memory to compress with, and abr asks for no more than " + std::to_string(kMaxLzmaEncoderMemory >> 20) +
+                                  " MiB (the greatest dictionary that `lzma -9` and `xz -9` use, 64 MiB, takes about 700 MiB; take the line out to compress with the usual 8 MiB)");
             result = lzma_alone_compress(plain, params);
             progress::advance(plain.size());
         } else {
@@ -1851,7 +1856,7 @@ void unpack_qcdt(const Bytes& data, const fs::path& dir) {
     m.set("type", "qcdt");
     save_qcdt(m, dir, "", "", t);
     save_envelope(m, dir, Envelope::capture(data, 0, t.consumed), data, 0, t.consumed);
-    m.save(dir / "manifest.txt", "abr qcdt manifest -- edit then `abr pack -i " + dir.string() + " -o dt.img`");
+    m.save(dir / "manifest.txt", "abr qcdt manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o dt.img`");
 }
 
 Bytes repack_qcdt(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -1917,7 +1922,7 @@ void unpack_aml(const Bytes& data, const fs::path& dir) {
     m.set("type", "aml");
     save_aml(m, dir, "", "", t);
     save_envelope(m, dir, Envelope::capture(data, 0, t.consumed), data, 0, t.consumed);
-    m.save(dir / "manifest.txt", "abr aml manifest -- edit then `abr pack -i " + dir.string() + " -o dtb.img`");
+    m.save(dir / "manifest.txt", "abr aml manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o dtb.img`");
 }
 
 Bytes repack_aml(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -2095,7 +2100,7 @@ void unpack_boot(const Bytes& whole, const fs::path& dir) {
     }
     save_avb_footer(m, dir, footer, host);
 
-    m.save(dir / "manifest.txt", "abr boot manifest -- edit then `abr pack -i " + dir.string() +
+    m.save(dir / "manifest.txt", "abr boot manifest -- edit then `abr pack -i " + shown(dir.string()) +
                                       " -o out.img`");
 }
 
@@ -2274,7 +2279,7 @@ void unpack_vendor_boot(const Bytes& whole, const fs::path& dir) {
     save_envelope(m, dir, env, host, off, img.consumed);
     save_avb_footer(m, dir, footer, host);
     m.save(dir / "manifest.txt", "abr vendor_boot manifest -- edit then `abr pack -i " +
-                                      dir.string() + " -o out.img`");
+                                      shown(dir.string()) + " -o out.img`");
 }
 
 Bytes repack_vendor_boot(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -2331,7 +2336,7 @@ void unpack_dtbo(const Bytes& whole, const fs::path& dir) {
     save_envelope(m, dir, Envelope::capture(data, 0, img.consumed), data, 0, img.consumed);
     save_avb_footer(m, dir, footer, data);
     m.save(dir / "manifest.txt",
-           "abr dtbo manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`");
+           "abr dtbo manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`");
 }
 
 Bytes repack_dtbo(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -2359,7 +2364,7 @@ void unpack_dtb(const Bytes& whole, const fs::path& dir) {
     save_envelope(m, dir, Envelope::capture(data, 0, split.consumed), data, 0, split.consumed);
     save_avb_footer(m, dir, footer, data);
     m.save(dir / "manifest.txt",
-           "abr dtb manifest -- edit then `abr pack -i " + dir.string() + " -o out.dtb`");
+           "abr dtb manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.dtb`");
 }
 
 Bytes repack_dtb(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -2417,7 +2422,7 @@ void unpack_vbmeta(const Bytes& data, const fs::path& dir) {
         m.set(p + "_info", v.descriptors[i].describe());  // informational comment, ignored on read
     }
     m.save(dir / "manifest.txt",
-           "abr vbmeta manifest -- edit then `abr pack -i " + dir.string() +
+           "abr vbmeta manifest -- edit then `abr pack -i " + shown(dir.string()) +
                " -o out.img` (keys/avb_key.pem in the folder re-signs with a key of your own)");
 }
 
@@ -2494,7 +2499,7 @@ void unpack_uimage(const Bytes& data, const fs::path& dir) {
     if (!env.tail.empty())
         note(std::to_string(env.tail.size()) + " bytes after the uImage are kept verbatim (tail.bin)");
     m.save(dir / "manifest.txt",
-           "abr uimage manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`\n"
+           "abr uimage manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`\n"
            "# NOTE: data.bin is the payload with its compression taken off (data_compression, data_level say what it\n"
            "# was; pack makes the stream again). `compression` is the field of the uImage header, which U-Boot reads.");
 }
@@ -2714,7 +2719,7 @@ bool unpack_fit(const Bytes& data, const fs::path& dir, std::string& why) {
                   : o.layout.place == fit::Place::OFFSET ? "the data is behind the tree (data-offset)"
                                                           : "the data is behind the tree (data-position)")
               << " -> " << (dir / "fit.its").generic_string() << "\n";
-    m.save(dir / "manifest.txt", "abr fit manifest -- edit fit.its or the files of the images, then `abr pack -i " + dir.string() + " -o out.itb`");
+    m.save(dir / "manifest.txt", "abr fit manifest -- edit fit.its or the files of the images, then `abr pack -i " + shown(dir.string()) + " -o out.itb`");
     return true;
 }
 
@@ -2982,7 +2987,7 @@ void unpack_elf_boot(const Bytes& data, const fs::path& dir) {
              "): the bytes around the segments are kept in .abr_raw/elf_layout.bin, the image is built in that layout");
     }
     m.save(dir / "manifest.txt",
-           "abr elf_boot manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`");
+           "abr elf_boot manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`");
 }
 
 Bytes repack_elf_boot(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -3010,17 +3015,17 @@ Bytes repack_elf_boot(const Manifest& m, const fs::path& dir, const RepackOption
         try {
             const std::vector<uint64_t> order = split_numbers("elf_layout_order", m.get("elf_layout_order", ""));
             const std::vector<uint64_t> sizes = split_numbers("elf_layout_sizes", m.get("elf_layout_sizes", ""));
-            if (!fs::exists(file)) throw FormatError(file.generic_string() + " is not there");
+            if (!fs::exists(file)) throw FormatError(shown(file.generic_string()) + " is not there");
             const Bytes blob = read_file(file);
             uint64_t total = 0;
             for (uint64_t n : sizes) {
-                if (n > blob.size()) throw FormatError("elf_layout_sizes does not fit " + file.generic_string());
+                if (n > blob.size()) throw FormatError("elf_layout_sizes does not fit " + shown(file.generic_string()));
                 total += n;
             }
             for (uint64_t n : order)  // (a number that is the number of no segment is for the build to say: it falls back with the reason)
                 if (n > UINT32_MAX) throw FormatError("elf_layout_order has a number that is no segment's (" + std::to_string(n) + ")");
             if (sizes.size() != order.size() + 1 || total != blob.size())
-                throw FormatError("elf_layout_sizes does not fit " + file.generic_string());
+                throw FormatError("elf_layout_sizes does not fit " + shown(file.generic_string()));
             legacy::ElfLayout L;
             size_t at = 0;
             L.header.assign(blob.begin(), blob.begin() + static_cast<std::ptrdiff_t>(sizes[0]));
@@ -3080,7 +3085,7 @@ void unpack_krnl(const Bytes& host, const fs::path& dir) {
     }
     const Envelope env = Envelope::capture(host, 0, img.file_size());
     save_envelope(m, dir, env, host, 0, img.file_size());
-    m.save(dir / "manifest.txt", "abr krnl manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`");
+    m.save(dir / "manifest.txt", "abr krnl manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`");
 }
 
 Bytes repack_krnl(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -3229,7 +3234,7 @@ void unpack_blob(const Bytes& host, const fs::path& dir) {
         write_file(dir / file, b.parts[i].data);
         m.set("blob_part" + std::to_string(i) + "_file", file);
     }
-    m.save(dir / "manifest.txt", "abr blob manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`");
+    m.save(dir / "manifest.txt", "abr blob manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`");
 }
 
 Bytes repack_blob(const Manifest& m, const fs::path& dir) {
@@ -3454,7 +3459,7 @@ void unpack_chromeos(const Bytes& host, const fs::path& dir) {
     m.set("type", "chromeos");
     save_chromeos_fields(m, dir, *c);
     save_raw(m, dir, "chromeos_kernel", kernel, "chromeos_kernel.bin");
-    m.save(dir / "manifest.txt", "abr ChromeOS kernel blob manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`");
+    m.save(dir / "manifest.txt", "abr ChromeOS kernel blob manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`");
 }
 
 Bytes repack_chromeos(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -3626,7 +3631,7 @@ void unpack_osip(const Bytes& host, const fs::path& dir) {
     else m.set("osip_sector_pad", "none");
     const Envelope env = Envelope::capture(host, 0, pad.core_size);
     save_envelope(m, dir, env, host, 0, pad.core_size);
-    m.save(dir / "manifest.txt", "abr osip manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`");
+    m.save(dir / "manifest.txt", "abr osip manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`");
 }
 
 Bytes repack_osip(const Manifest& m, const fs::path& dir, const RepackOptions& opt) {
@@ -4108,7 +4113,7 @@ void unpack_mtk_image(const Bytes& data, const fs::path& dir) {
         note(std::to_string(opaque_pictures) + " picture(s) are no size that abr knows (or no pixels at all): they stay files of their bytes as they are (img-NNN.bin)");
 
     m.save(dir / "manifest.txt",
-           "abr mtk_image manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`\n"
+           "abr mtk_image manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`\n"
            "# NOTE: a section's file holds its data with the compression taken off (section<i>_compression, _level say what it was; pack makes the\n"
            "# stream again). A table of pictures (the logo) is a folder of PNG files; section<i>_logo_format is how their pixels are stored, and the\n"
            "# size of a picture is what abr guessed from its pixel count -- the PNG is as many pixels as the bootloader draws, keep its size.\n"
@@ -4438,7 +4443,7 @@ void unpack_mtk_preloader(const Bytes& data, const fs::path& dir) {
         warn("the image is " + std::to_string(fi.total_size) + " bytes, more than the max_size that FILE_INFO gives (" + hex_text(fi.max_size) + ")");
 
     m.save(dir / "manifest.txt",
-           "abr mtk_preloader manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`\n"
+           "abr mtk_preloader manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`\n"
            "# NOTE: FILE_INFO's sizes (hdr_size, total_size, sig_size) and the sizes in the BRLYT are worked out by pack, from the files. The code that starts\n"
            "# at load_addr + jump_offset is loader.bin. headers.bin holds the GFH headers behind FILE_INFO as they are in the image (each: \"MMM\" and its\n"
            "# version, its size, its type, its body). signature=sha256 is made again by pack; signature.bin (any other signature) is kept as it is.");
@@ -4767,7 +4772,7 @@ void unpack_mbn(const Bytes& data, const fs::path& dir) {
         note("the signature and the certificate chain are kept as they are (abr cannot sign): an image that is edited no longer matches them, and a loader that checks the signature will not accept it");
 
     m.save(dir / "manifest.txt",
-           "abr mbn manifest -- edit then `abr pack -i " + dir.string() + " -o out.mbn`\n"
+           "abr mbn manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.mbn`\n"
            "# NOTE: pack works out the sizes of the header (code_size, sig_size, cert_size, ...), image_size and, with ptrs=derived, the addresses of the signature and the\n"
            "# chain, from the files. code.bin is the code (code_compression says what it was compressed with: it is compressed again). metadata*.bin, signature*.bin and\n"
            "# cert_chain*.bin are the other parts of the structure; delete the key of one (metadata_file, signature_file, ...) to leave it out. The other words of the header\n"
@@ -4891,7 +4896,7 @@ void unpack_mbn_elf(const Bytes& data, const fs::path& dir) {
         note("the signature and the certificate chain are kept as they are (abr cannot sign): an image that is edited no longer matches them, and a loader that checks the signature will not accept it");
 
     m.save(dir / "manifest.txt",
-           "abr mbn_elf manifest -- edit then `abr pack -i " + dir.string() + " -o out.mbn`\n"
+           "abr mbn_elf manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.mbn`\n"
            "# NOTE: seg<N>.bin is the data of program header N (seg<N>_compression says what it was compressed with: it is compressed again). pack writes the ELF header, the\n"
            "# program headers and the data of the segments in the order they were in, and works out p_filesz and the hash segment; segN_offset is where the data of segment N was\n"
            "# and is kept while the segments before it leave room (they move it on when they grow); p_memsz grows with p_filesz where it must. hash_table=sha256 (sha1, sha384) is\n"
@@ -5232,7 +5237,7 @@ void unpack_splash(const Bytes& data, const fs::path& dir) {
                   << (p.blocks == 0 ? std::string("the header counts no blocks") : std::to_string(p.blocks) + (p.blocks == 1 ? " block" : " blocks")) << ") -> " << files[i].file << "\n";
     }
     m.save(dir / "manifest.txt",
-           "abr splash manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`\n"
+           "abr splash manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`\n"
            "# NOTE: every picture is a PNG (picture<N>_file). picture<N>_compression says how the image holds its pixels: rle24 (run-length coded) or none (as they are, blue,\n"
            "# green, red). A picture that is not changed goes back as the very bytes it was; a changed one is coded again, and pack works out its size, the blocks that\n"
            "# the header names and the places of the pictures. The size of a PNG may differ from the original: the header of the image says the size the picture has.");
@@ -5250,6 +5255,7 @@ Bytes repack_splash(const Manifest& m, const fs::path& dir, const RepackOptions&
     s.header_rest = m.get_hex("header_rest");
     s.pictures.resize(n);
     const bool last_padded = m.get_bool("last_padded", false);
+    std::vector<uint8_t> padded(n, 0);  // (a byte each, not a bit: the pictures are done by several threads)
     par::for_each(n, [&](size_t i) {
         const std::string prefix = "picture" + std::to_string(i);
         const std::string coding = m.get(prefix + "_compression", "rle24");
@@ -5275,6 +5281,11 @@ Bytes repack_splash(const Manifest& m, const fs::path& dir, const RepackOptions&
             p.height = was_height;
             p.data = std::move(loaded.stored);
             p.blocks = m.get_u32(prefix + "_blocks", splash::qc_blocks(p.data.size()));
+            // (the blocks that the header names hold the data: it reaches as far as they do, or ends with the file. A header that names fewer cuts the picture off --
+            // an image that nothing reads. More are taken as they are: an image that was cut short has them, and nothing is written for them.)
+            if (p.blocks != 0 && uint64_t{p.blocks} * splash::kQcBlock < p.data.size())
+                throw FormatError("manifest.txt: " + shown(prefix + "_blocks=" + m.get(prefix + "_blocks")) + " is less than the picture takes: its data is " + std::to_string(p.data.size()) + " bytes, " +
+                                  std::to_string(splash::qc_blocks(p.data.size())) + " blocks of " + std::to_string(splash::kQcBlock) + " (name at least that many, or 0 for a single picture whose size its data tells)");
         } else {
             if (!loaded.untouched) note_new_size(m.get_path(prefix + "_file"), loaded.pixels, was_width, was_height);
             p.width = loaded.pixels.width;
@@ -5288,10 +5299,24 @@ Bytes repack_splash(const Manifest& m, const fs::path& dir, const RepackOptions&
             else if (loaded.untouched && m.has(prefix + "_blocks")) p.blocks = std::max(was_blocks, needed);
             else p.blocks = needed;
             // (every picture but the last is followed by the next at once; the last is padded as the image's was)
-            if (p.blocks != 0 && (i + 1 < n || last_padded)) p.data.resize(size_t{p.blocks} * splash::kQcBlock, 0);
+            padded[i] = p.blocks != 0 && (i + 1 < n || last_padded);
         }
     });
-    return assemble_envelope(m, dir, splash::qc_build(s), opt);
+    // The padding is made here and not above, because here the size of what it makes is known before a byte of it is: the blocks of manifest.txt are a number of 32 bits, of
+    // 512 bytes each (2 TiB at the most, and a picture of every one of 25).
+    uint64_t total = 0;
+    for (size_t i = 0; i < n; ++i) total += padded[i] ? uint64_t{s.pictures[i].blocks} * splash::kQcBlock : s.pictures[i].data.size();
+    if (total > kMaxImageSize)
+        throw FormatError("manifest.txt: the pictures with the blocks that picture<N>_blocks name would take " + std::to_string((total + (uint64_t{1} << 20) - 1) >> 20) + " MiB; no splash image is more than " +
+                          std::to_string(kMaxImageSize >> 20) + " MiB (the blocks of a picture are 512 bytes each, and a picture that was changed takes as many as its data needs)");
+    for (size_t i = 0; i < n; ++i)
+        if (padded[i]) s.pictures[i].data.resize(size_t{s.pictures[i].blocks} * splash::kQcBlock, 0);
+    Bytes image = splash::qc_build(s);
+    // What pack writes is what unpack reads: the pictures are looked at again the way unpack looks at them, so that a number of the manifest that the checks above do not
+    // know (a header that does not hold what it counts) is not made into an image that abr itself refuses.
+    if (const std::string why = splash::qc_problem(image); !why.empty())
+        throw FormatError("the image abr would write is not a splash image that it reads again (" + why + "): something in manifest.txt does not agree with the pictures (the blocks, the sizes, the coding)");
+    return assemble_envelope(m, dir, image, opt);
 }
 
 void print_splash_info(const Bytes& data) {
@@ -5387,7 +5412,7 @@ void unpack_oplus_logo(const Bytes& data, const fs::path& dir) {
     if (!is_all_zero(l.preamble))
         note("the " + std::to_string(l.preamble.size()) + " bytes in front of the header are not zeros: kept as they are (preamble.bin; abr cannot make them again)");
     m.save(dir / "manifest.txt",
-           "abr oplus_logo manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`\n"
+           "abr oplus_logo manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`\n"
            "# NOTE: entry<N>_file is the picture (a BMP) with the compression taken off (entry<N>_compression, entry<N>_level: pack compresses it again). pack works out the\n"
            "# places of the pictures and their sizes; entry<N>_plain_size is the size of the BMP as the header says (the size of the file, when the file was changed).\n"
            "# To leave a picture out delete its keys, number the ones behind it again and change entries=. The words of the header (logo_*) are kept as they are.");
@@ -5504,7 +5529,7 @@ void unpack_xiaomi_logo(const Bytes& data, const fs::path& dir) {
     if (!is_all_zero(l.preamble))
         note("the " + std::to_string(l.preamble.size()) + " bytes in front of the table are not zeros: kept as they are (preamble.bin)");
     m.save(dir / "manifest.txt",
-           "abr xiaomi_logo manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`\n"
+           "abr xiaomi_logo manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`\n"
            "# NOTE: picture<N>_file is the file of a picture, as the image holds it (a BMP; a PNG in some images). pack puts every file into whole units of 4096 bytes\n"
            "# (zeros behind it) and works out the table. To leave a picture out delete its key, number the ones behind it again and change pictures=.");
 }
@@ -5626,7 +5651,7 @@ void unpack_moto_logo(const Bytes& data, const fs::path& dir) {
         else std::cout << "kept as it is -> " << files[i] << "\n";
     }
     m.save(dir / "manifest.txt",
-           "abr moto_logo manifest -- edit then `abr pack -i " + dir.string() + " -o out.img`\n"
+           "abr moto_logo manifest -- edit then `abr pack -i " + shown(dir.string()) + " -o out.img`\n"
            "# NOTE: a MotoRun picture is a PNG (entry<N>_file, entry<N>_compression=motorun): unchanged, it goes back as the very bytes it was; changed, it is run-length\n"
            "# coded again. Any other picture is the file it is. pack puts the pictures at multiples of align, filled up with header_fill (up to the first) and gap_fill (between\n"
            "# two), and works out the table. An entry with no entry<N>_file is an empty slot.");
@@ -5937,7 +5962,7 @@ void report_layout(Fmt f, const Bytes& image, const Wrappers& wrap, const fs::pa
         } catch (const std::exception&) {
         }
         annotate_layout(*l, m, dir);
-        std::cout << "layout of " << name << " (" << l->format << ", " << l->size << " bytes"
+        std::cout << "layout of " << shown(name) << " (" << l->format << ", " << l->size << " bytes"
                   << (wrap.recorded() || wrap.sin ? "; offsets are those of the plain image inside its wrapper" : "") << "):\n"
                   << layout::render(*l, "  ", static_cast<unsigned>(console::columns(1)));
         layout::write_manifest_block(manifest_file, *l, what);
@@ -6017,7 +6042,7 @@ void print_info(const fs::path& path) {
     const Bytes& data = peel_wrappers(raw, wrap);
 
     Fmt f = detect_format(data);
-    std::cout << "file:   " << path.string() << " (" << raw.size() << " bytes)\n";
+    std::cout << "file:   " << shown(path.string()) << " (" << raw.size() << " bytes)\n";
     if (wrap.sin) {
         std::cout << "wrapper: " << legacy::describe_sin(*wrap.sin)
                   << " (abr unpacks the image inside; a repack writes that image, not a SIN)\n";
@@ -6639,7 +6664,7 @@ void do_unpack(const fs::path& in, const fs::path& outdir) {
     const Bytes& payload = peel_wrappers(data, wrap);
 
     Fmt f = detect_format(payload);
-    if (f == Fmt::UNKNOWN) throw FormatError(in.string() + ": " + describe_unknown(payload));
+    if (f == Fmt::UNKNOWN) throw FormatError(shown(in.string()) + ": " + describe_unknown(payload));
     // A file of device trees has no component to decode and no ramdisk: its work is the trees, and the bar is not to jump over the rest of the plan.
     if (f == Fmt::DTB || f == Fmt::DTBO || f == Fmt::QCDT || f == Fmt::AML) progress::begin("unpack", {{"read", 1}, {"dts", 8}, {"verify", 5}});
     // A directory this unpack made is not left behind, empty or half written, when it fails (a cut-short
@@ -6680,7 +6705,7 @@ void do_unpack(const fs::path& in, const fs::path& outdir) {
             case Fmt::XIAOMI_LOGO: unpack_xiaomi_logo(payload, outdir); break;
             case Fmt::MOTO_LOGO: unpack_moto_logo(payload, outdir); break;
             case Fmt::UNKNOWN:
-                throw FormatError(in.string() + ": " + describe_unknown(payload));
+                throw FormatError(shown(in.string()) + ": " + describe_unknown(payload));
         }
 
         if (wrap.recorded()) {
@@ -6714,7 +6739,7 @@ void do_unpack(const fs::path& in, const fs::path& outdir) {
                 what += std::string(what.empty() ? "" : ", ") + "LOKI-patched";
             }
             m.save(outdir / "manifest.txt",
-                   "abr manifest (" + what + ") -- edit then `abr pack -i " + outdir.string() + " -o out.img`");
+                   "abr manifest (" + what + ") -- edit then `abr pack -i " + shown(outdir.string()) + " -o out.img`");
         }
         save_root_info(outdir);
     } catch (...) {
@@ -6726,7 +6751,7 @@ void do_unpack(const fs::path& in, const fs::path& outdir) {
     }
 
     std::cout << "unpacked " << wrap.adjectives() << fmt_name(f)
-              << " -> " << outdir.string() << "/\n";
+              << " -> " << shown(outdir.string() + "/") << "\n";
     report_layout(f, payload, wrap, outdir, "the image this folder was unpacked from", in.filename().string());
     if (wrap.sin) {
         for (const std::string& n : wrap.sin->notes) warn(n);
@@ -6774,7 +6799,7 @@ void pack_device_trees(const fs::path& dir, const fs::path& out, const qcdt::Mak
     if (const fs::path read = find_read_file(out); !read.empty())
         throw FormatError("-o " + shown(out.string()) + " is a file this run has read (" + shown(read.string()) + "); the table would be written over it. Name another file");
     write_file(out, table);
-    std::cout << "packed qcdt -> " << out.string() << " (" << table.size() << " bytes): " << qcdt_summary(made.table) << "\n";
+    std::cout << "packed qcdt -> " << shown(out.string()) << " (" << table.size() << " bytes): " << qcdt_summary(made.table) << "\n";
 }
 
 // The keys a folder brings (keys/): keys of its own for what abr signs again when the content has changed. None is needed: abr has the
@@ -6883,7 +6908,7 @@ void do_pack(const fs::path& dir, const fs::path& out) {
         throw FormatError("-o " + shown(out.string()) + " is a file this pack has read (" + shown(read.string()) +
                           "); the image would be written over it. Name another file");
     write_file(out, result);
-    std::cout << "packed " << fmt_name(f) << " -> " << out.string() << " (" << result.size() << " bytes)\n";
+    std::cout << "packed " << fmt_name(f) << " -> " << shown(out.string()) << " (" << result.size() << " bytes)\n";
     {
         Wrappers wrap;
         const Bytes& payload = peel_wrappers(result, wrap);

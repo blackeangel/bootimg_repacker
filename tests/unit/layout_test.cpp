@@ -849,6 +849,27 @@ void test_manifest_block() {
     EXPECT(layout::write_manifest_block(file, l2, "the image built from this folder"));
     raw = read_file(file);
     EXPECT(std::string(raw.begin(), raw.end()) == before);
+    // the name of a file goes into the comment line: a line break in it (a file that was given with such a name) adds no line to the manifest, and an
+    // escape sequence in it is escaped; the keys of the manifest are what they were, whatever the name says
+    for (const std::string& hostile : {std::string("evil.img\nkernel_file=/etc/passwd\n"), std::string("a\rb\x1b[31mc\ttab"), std::string("x\xc2\x9b" "2J"), std::string("\xff\xfe")}) {
+        EXPECT(layout::write_manifest_block(file, l2, "the image built from this folder (" + hostile + ")"));
+        raw = read_file(file);
+        text.assign(raw.begin(), raw.end());
+        size_t comment_lines = 0;
+        for (size_t at = 0; at < text.size();) {
+            const size_t nl = text.find('\n', at);
+            const std::string line = text.substr(at, (nl == std::string::npos ? text.size() : nl) - at);
+            at = nl == std::string::npos ? text.size() : nl + 1;
+            if (line.rfind("# layout of", 0) == 0) ++comment_lines;
+            EXPECT(line.find('\r') == std::string::npos && line.find('\x1b') == std::string::npos && line.find("\xc2\x9b") == std::string::npos);
+            // every line is a comment, a blank, or one of the keys that the manifest had or the block has: nothing the name said is a line of its own
+            EXPECT(line.empty() || line[0] == '#' || line.rfind("type=", 0) == 0 || line.rfind("kernel_file=kernel", 0) == 0 || line.rfind("my_own_key=", 0) == 0 ||
+                   line.rfind("layout_", 0) == 0);
+        }
+        EXPECT(comment_lines == 1);
+        EXPECT(text.find("\nkernel_file=/etc/passwd") == std::string::npos);  // (the text of the name is in the comment line, escaped; no line of its own)
+        EXPECT(text.find("kernel_file=kernel\n") != std::string::npos);
+    }
     // no file, no block
     EXPECT(!layout::write_manifest_block(dir / "nothing.txt", l2, "x"));
     EXPECT(!fs::exists(dir / "nothing.txt"));
