@@ -727,7 +727,7 @@ def real_images():
     if REAL is None:
         print("note: no real image was judged (ABR_REAL_IMAGES is not set)")
         return
-    judged = looked = 0
+    judged = looked = rooted = 0
     for name in sorted(os.listdir(REAL)):
         image = os.path.join(REAL, name)
         if not os.path.isfile(image):
@@ -761,7 +761,16 @@ def real_images():
                 live.check("APatch" not in told(result), "%s: APatch is not told for a kernel without KP1158" % name, result)
             if b"KSULKM1\0" not in blob and not has_ksu and b"ksu_" not in blob and b"/data/adb/ksud" not in blob:
                 live.check("KernelSU" not in told(result), "%s: KernelSU is not told for an image without a trace of it" % name, result)
-    print("note: %d real images judged, %d of them with a ramdisk tree" % (judged, looked))
+            # the other way round, judged by the two strings that a kernel with KernelSU built in holds (the path of its daemon, and the SELinux label of its files): a real boot.img
+            # of a device with KernelSU (header v3, a 4.19 kernel of 27 MiB that is not compressed) has both, and abr has to name it, with the strings as the evidence
+            if b"/data/adb/ksud" in blob and b"u:object_r:ksu_file:s0" in blob:
+                rooted += 1
+                live.check("KernelSU" in told(result), "%s: KernelSU is told for a kernel that holds /data/adb/ksud and the label ksu_file" % name, result)
+                live.check("built into the kernel" in result, "%s: ... as built into the kernel" % name, result)
+                root_txt = os.path.join(out, "root_info.txt")
+                live.check(os.path.isfile(root_txt) and "/data/adb/ksud at 0x%x" % blob.find(b"/data/adb/ksud") in open(root_txt, encoding="utf-8").read(),
+                           "%s: root_info.txt names the string and its place in the kernel" % name)
+    print("note: %d real images judged, %d of them with a ramdisk tree, %d of them with KernelSU in the kernel" % (judged, looked, rooted))
 
 
 def main():

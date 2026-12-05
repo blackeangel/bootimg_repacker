@@ -28,6 +28,7 @@ uImage and a FIT with two kernels (made by `mkimage`), a Sony ELF, a Rockchip KR
 One FAIL line for each check that does not hold; exit status 1 when there is one. `cpio`, `dtc`, `openssl`, `mkimage`, `readelf`, `gcc`, `tar`, `zip`, `7z`, `ar` and
 the compressors are the judges and the makers; a piece whose program is not installed is a SKIP line and the rest runs.
 """
+import array
 import datetime
 import gzip
 import hashlib
@@ -1081,7 +1082,7 @@ def archive_pieces():
         return made("tar --format=%s" % fmt, rc, out, err)
 
     def zip_of(name, root, *flags):
-        path = live.fresh(name)
+        path = os.path.abspath(live.fresh(name))  # (zip runs in `root`: a path relative to the work directory is not a path there, and the piece was left out without a word but a note)
         rc, _, err = tool("zip", "-r", "-y", "-q", *flags, path, ".", cwd=root)
         if rc != 0:
             print("note: zip %s does not work here, that piece is left out: %s" % (" ".join(flags), err.strip()[:120]))
@@ -1100,12 +1101,12 @@ def archive_pieces():
     add("zip, bzip2", "zip", "zip", "zip", zip_of("bzip2.zip", short, "-Z", "bzip2"), short, times=True)
     add("zip64", "zip", "zip", "zip64", zip_of("zip64.zip", short, "-fz"), short, times=True)
     if HAVE["7z"]:
-        path = live.fresh("lzma.zip")
+        path = os.path.abspath(live.fresh("lzma.zip"))  # (7z runs in `plain`: a path relative to the work directory is not a path there)
         rc, _, err = tool("7z", "a", "-tzip", "-mm=LZMA", "-bd", "-y", path, *top(plain), cwd=plain)
         add("zip, LZMA (7z)", "zip", "zip", "zip", made("7z a -tzip -mm=LZMA", rc, read(path) if rc == 0 else b"", err), plain, meta=False)
     else:
         skip("a zip with LZMA members", "7z")
-    path = live.fresh("flat.a")
+    path = os.path.abspath(live.fresh("flat.a"))
     rc, _, err = tool("ar", "rcs", path, *top(flat), cwd=flat)
     ar = made("ar rcs", rc, read(path) if rc == 0 else b"", err)
     add("ar, GNU", "ar", "a", "GNU ar", ar, flat, meta=False)
@@ -1459,12 +1460,34 @@ def judge_real_archive(label, bins, f):
         live.check(not extra, "%s: the folder of binaries/%s has only names that the program lists" % (label, f), extra[:6])
 
 
+def offsets_run(data):
+    """The shape of kallsyms_offsets, looked for without abr's parser: a run of 32-bit numbers (4-aligned, little endian) that do not fall and rise by less than 256 KiB
+    at a step, with at least 2000 of the steps rising (the offsets of 20000 symbols from the base of the kernel). -> the offset of the first of the longest such run, or None.
+    A kernel that has a table of the relative kind has one; a kernel with none has only the runs of zeros of its .bss-like arrays and the tables of the character sets."""
+    words = array.array("I")
+    words.frombytes(data[:len(data) // 4 * 4])
+    if sys.byteorder == "big":
+        words.byteswap()
+    best = None
+    i, n = 0, len(words)
+    while i < n - 1:
+        j, rises = i, 0
+        while j + 1 < n and words[j + 1] >= words[j] and words[j + 1] - words[j] < 0x40000:
+            if words[j + 1] > words[j]:
+                rises += 1
+            j += 1
+        if rises >= 2000 and (best is None or j - i > best[1]):
+            best = (i * 4, j - i)
+        i = j + 1
+    return best[0] if best else None
+
+
 def real_kernels():
     """The kernels of the real images are judged by themselves: the symbol table and the strings are two views of one file. For a kernel whose table has
     `linux_banner`, the address of that symbol minus the offset at which abr found the banner is the address of the file's first byte; at the address of
     `linux_proc_banner` the file has to say "%s version %s (", and `__initramfs_start` is where abr says the initramfs is."""
     names = sorted(n for n in os.listdir(REAL) if os.path.isfile(os.path.join(REAL, n)))
-    tried = checked = 0
+    tried = checked = denied = looked_for = 0
     for n, name in enumerate(names):
         image = os.path.join(REAL, name)
         out = live.fresh("real_%d" % n)
@@ -1525,6 +1548,22 @@ def real_kernels():
             live.check(("%d =y" % yes) in section(s, "CONFIGURATION"), "real %s: the number of options that are =y" % name, section(s, "CONFIGURATION")[:200])
         else:
             live.check(not os.path.exists(os.path.join(info, "config")), "real %s: no config file when the kernel has none" % name)
+        # a kernel whose table was not found: the summary says it in words that agree with the configuration of the same kernel (a real kernel of a custom build, a boot.img with
+        # KernelSU in it, says CONFIG_KALLSYMS=y and has no table: it was not "built without" it), and a scan that is not abr's finds no table in the bytes
+        sym = section(s, "SYMBOLS")
+        if not os.path.isfile(os.path.join(info, "kallsyms.txt")):
+            says_y = bool(cfg) and re.search(rb"^CONFIG_KALLSYMS=y$", plain, re.M) is not None
+            if says_y:
+                live.check("none found: no symbol table, although the configuration says CONFIG_KALLSYMS=y" in sym, "real %s: no table, the configuration says CONFIG_KALLSYMS=y: the summary says both" % name, sym[:240])
+                denied += 1
+            else:
+                live.check("none found: no symbol table (kernel built without CONFIG_KALLSYMS" in sym, "real %s: no table, and nothing in the configuration says there is one: the summary says that" % name, sym[:240])
+            where = offsets_run(data)
+            live.check(where is None, "real %s: abr found no symbol table, and the bytes have no array of offsets either (one at %s)" % (name, where))
+            looked_for += 1
+        elif "offsets from the base" in sym:
+            live.check(offsets_run(data) is not None, "real %s: abr found a table of offsets, and the scan finds the array too (the scan is not blind)" % name)
+            looked_for += 1
         # initramfs archives: cpio lists what the folder holds
         for f in sorted(os.listdir(info)):
             if f.startswith("initramfs") and f.endswith(".cpio") and HAVE["cpio"]:
@@ -1560,7 +1599,8 @@ def real_kernels():
                     live.check(rc == 0 and read(back) == read(p[:-4] + ".dtb"), "real %s: dtc compiles binaries/%s to the blob that was in the kernel" % (name, f), err)
         shutil.rmtree(out, ignore_errors=True)
     live.check(tried > 0, "real kernels: at least one image with a kernel was tried", names)
-    print("note: %d real images with a kernel, %d symbol tables confirmed by the kernel itself" % (tried, checked))
+    print("note: %d real images with a kernel, %d symbol tables confirmed by the kernel itself, %d tables looked for by a scan of the bytes (%d kernels whose configuration says CONFIG_KALLSYMS=y have none)" %
+          (tried, checked, looked_for, denied))
 
 
 if __name__ == "__main__":

@@ -13,11 +13,15 @@ other tool in it):
     (ABR_COLUMNS is a number; a pipe is not wrapped), and the images of ABR_REAL_IMAGES (when set) are told the same way;
   * a pseudo terminal of 56 columns (where there is one): the width is the terminal's, with no ABR_COLUMNS; while the progress bar is drawn nothing
     else is written (not one line break before the bar is taken away, once, and the lines come after it), what comes out is what a pipe gets,
-    no line is wider than the terminal, nothing is drawn after the last line; ABR_PROGRESS=never draws no bar at all.
+    no line is wider than the terminal, nothing is drawn after the last line; ABR_PROGRESS=never draws no bar at all;
+  * the name of a file that abr is given (an escape sequence and a byte that is no UTF-8 in it, a line break, a backslash): `info`, `unpack` and
+    `pack` show it, they do not print it as it is, and the manifest that `pack` writes a line to has no line that the name made.
 """
 import os
 import re
+import shutil
 import struct
+import subprocess
 import sys
 import zlib
 
@@ -215,6 +219,51 @@ def main():
             live.check(squeeze(text).count("ABR_THREADS") == 1 and "-o" in text, "help at %d columns: the paragraphs are there once" % columns)
         rc, text = live.run()
         live.check(rc != 0 and "abr unpack" in text, "no arguments: the usage and a failure", text[:200])
+
+    # ---- the name of a file that abr is given: shown, not printed as it is (a name is bytes; on a system whose names are not, there is nothing to test).
+    # abr runs with its output filter off (ABR_UNFILTERED_OUTPUT=1), as it does for the fuzzer: the filter is the last line of defence and hides a message that forgot to quote
+    emulated_names = bool(os.environ.get("ABR_RUNNER")) or abr.lower().endswith(".exe") or wrapped_for_emulator(abr)
+    with live.section("names"):
+        if emulated_names and (abr.lower().endswith(".exe") or "wine" in open(abr, "rb").read(512).decode("latin-1", "replace")):
+            print("SKIP: names with control characters in them (a Windows build under wine: Windows has no such names)")
+        else:
+            work_b = os.fsencode(live.work)
+            run_b = lambda *args: (lambda r: (r.returncode, r.stdout + r.stderr))(subprocess.run([os.fsencode(abr), *args], capture_output=True, env=dict(live.env, ABR_UNFILTERED_OUTPUT="1")))
+            for label, name in (("an escape sequence and a byte that is no UTF-8", b"x\x1b[31m\xffy.img"), ("a line break", b"two\nlines.img"),
+                                ("a C1 control (U+009B)", "c1\u009bz.img".encode("utf-8")), ("a backslash", b"a\\b.img")):
+                try:
+                    named = os.path.join(work_b, b"names_" + name)
+                    shutil.copyfile(small, named)
+                except OSError as e:
+                    live.check(False, label + ": the file could be made", str(e))
+                    continue
+                rc, out = run_b(b"info", b"-i", named)
+                raw_bad = b"\x1b" in out or b"\xff" in out or b"\xc2\x9b" in out
+                body = os.fsencode(live.work).decode("utf-8", "replace")
+                live.check(rc == 0 and not raw_bad, label + ": info shows the name, it does not print it as it is", repr(out[:300]))
+                file_line = [ln for ln in out.split(b"\n") if ln.startswith(b"file:")]
+                live.check(len(file_line) == 1 and b"names_" in file_line[0], label + ": info has one `file:` line that has the name", repr(file_line))
+                if label == "a backslash":
+                    live.check(file_line and b"a\\b.img" in file_line[0] and b"a\\\\b.img" not in file_line[0],
+                               "a backslash: shown as it is, once, not doubled (a path of Windows reads as it is)", repr(file_line))
+                unpacked = os.path.join(work_b, b"names_out_" + name)
+                shutil.rmtree(unpacked, ignore_errors=True)
+                rc, out = run_b(b"unpack", b"-i", named, b"-o", unpacked)
+                live.check(rc == 0 and b"\x1b" not in out and b"\xff" not in out and b"\xc2\x9b" not in out, label + ": unpack names the folder it made, escaped", repr(out[:300]))
+                # pack to a file with that name: the line that says where it went, and the title of the layout, show it as well; the manifest keeps its lines
+                made = os.path.join(work_b, b"names_made_" + name)
+                rc, out = run_b(b"pack", b"-i", unpacked, b"-o", made)
+                live.check(rc == 0 and b"\x1b" not in out and b"\xff" not in out and b"\xc2\x9b" not in out, label + ": pack says where the image went, escaped", repr(out[:300]))
+                manifest = b""
+                try:
+                    with open(os.path.join(unpacked, b"manifest.txt"), "rb") as f:
+                        manifest = f.read()
+                except OSError:
+                    pass
+                keys_ok = all(ln == b"" or ln.startswith(b"#") or re.match(rb"[A-Za-z0-9_.]+=", ln) for ln in manifest.split(b"\n"))
+                live.check(manifest and keys_ok and b"\x1b" not in manifest and b"\xff" not in manifest and b"\r" not in manifest,
+                           label + ": the manifest has comments, blank lines and keys only, with nothing in it that a terminal would act on", repr(manifest[-400:]))
+                live.check(os.path.exists(made) and open(made, "rb").read() == open(small, "rb").read(), label + ": the image that was packed is the image that was unpacked")
 
     # ---- the images of the corpus, when there is one
     real = os.environ.get("ABR_REAL_IMAGES")

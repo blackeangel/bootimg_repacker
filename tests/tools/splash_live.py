@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Runs abr on the images of mk_splash.py and judges the result with the independent decoders of mk_splash.py: info, unpack, an untouched pack (byte for
-byte), edited pictures (another size, another coding), and damaged images (cut short, bytes changed: abr must refuse or take them, and what it takes must
-pack again). Prints one FAIL line for every check that does not hold and a last line with the counts; the exit status is 1 when there is a FAIL line.
+byte), edited pictures (another size, another coding), the blocks that the header names (every number of 32 bits that a person may write), and damaged images (cut
+short, bytes changed: abr must refuse or take them, and what it takes must pack again). Prints one FAIL line for every check that does not hold and a last line with the counts; the exit status is 1 when there is a FAIL line.
 
   splash_live.py ABR GENDIR WORKDIR      (GENDIR is what `mk_splash.py gen` made)
 """
@@ -13,6 +13,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 
 ABR, GEN, WORK = sys.argv[1], sys.argv[2], sys.argv[3]
 spec = importlib.util.spec_from_file_location("mk_splash", os.path.join(os.path.dirname(os.path.abspath(__file__)), "mk_splash.py"))
@@ -350,7 +351,103 @@ for skeleton, at, width in NAME_FIELDS:
                 if rc2 == 0:
                     check(open(back, "rb").read() == d, "%s with the name %r: packs back to the same bytes" % (skeleton, bad))
 
-print("passed %d, failed %d, damaged-image runs %d (died %d)" % (passed, len(failed), mutations, crash))
+# ----------------------------------------------------------------------------------------------------------- 5. the blocks that the header names
+# `picture<N>_blocks` of manifest.txt is the number of blocks of 512 bytes that the header of the image names for a picture: a number of 32 bits that a person edits. No number may
+# make pack write an image that abr itself cannot read (picture0_blocks=6 for a picture that takes 37 blocks cut the picture off: the fuzzer of the repack found it), or ask
+# for memory that nobody has (picture0_blocks=4294967295 with the padding of the last picture to be made asked for 2 TiB: the sanitizer job of CI found it). What pack
+# takes is read again by `info` and `unpack`; what it refuses it refuses in words, without an image.
+splash_names = [n for n in names if n.startswith("splash")]
+blocks_cases = 0
+blocks_taken = 0
+blocks_refused = 0
+unpacked_once = {}
+
+
+def blocks_unpacked(skeleton):
+    """the folder that `skeleton` unpacks to (made once)"""
+    if skeleton not in unpacked_once:
+        unpacked_once[skeleton] = fresh("blk_" + skeleton)
+        rc, text = unpack(os.path.join(GEN, skeleton + ".img"), unpacked_once[skeleton])
+        assert rc == 0, text
+    return unpacked_once[skeleton]
+
+
+def blocks_pack(skeleton, edits, drop_raw=False):
+    """pack the unpacked `skeleton` with the (key, value) pairs `edits` in its manifest: (rc, text, the image or None, seconds)"""
+    global blocks_cases
+    blocks_cases += 1
+    folder = fresh("blk_case")
+    shutil.copytree(blocks_unpacked(skeleton), folder)
+    if drop_raw:  # (the pictures are then coded again from the PNGs, as they are when the raw copies are not believed)
+        shutil.rmtree(os.path.join(folder, ".abr_raw"), ignore_errors=True)
+    for key, value in edits:
+        manifest_set(folder, key, value)
+    image = os.path.join(WORK, "blk_case.img")
+    if os.path.exists(image):
+        os.unlink(image)
+    began = time.monotonic()
+    rc, text = abr("pack", "-i", folder, "-o", image)
+    return rc, text, (image if os.path.exists(image) else None), time.monotonic() - began
+
+
+def blocks_judge(label, rc, text, image, seconds):
+    """a pack that took the manifest wrote an image that abr reads again; one that did not said why and wrote none"""
+    global blocks_taken, blocks_refused
+    check(seconds < 30, label + ": pack takes %.1f s" % seconds)
+    if rc == 0:
+        blocks_taken += 1
+        check(image is not None, label + ": pack succeeded and wrote no image")
+        if image is None:
+            return
+        r2, t2 = abr("info", "-i", image)
+        check(r2 == 0 and "format: splash" in t2, label + ": info does not read the image that pack wrote", t2[-300:])
+        back = fresh("blk_back")
+        r3, t3 = unpack(image, back)
+        check(r3 == 0, label + ": unpack does not read the image that pack wrote", t3[-300:])
+    else:
+        blocks_refused += 1
+        check(image is None, label + ": pack refused and left an image behind")
+        check(rc == 1 and "error:" in text and "terminate called" not in text and "bad_alloc" not in text, label + ": pack refused without a word that says why (rc %d)" % rc, text[-300:])
+
+
+# what the finds were, said as they are
+rc, text, image, secs = blocks_pack("splash_rle", [("picture0_blocks", "36")])
+check(rc == 1 and image is None and "picture0_blocks=36" in text and "less than the picture takes" in text and "37 blocks" in text,
+      "splash_rle: picture0_blocks=36 for a picture of 37 blocks is refused, naming the key", text[-300:])
+rc, text, image, secs = blocks_pack("splash_rle", [("picture0_blocks", "6")])
+check(rc == 1 and image is None and "picture0_blocks=6" in text, "splash_rle: picture0_blocks=6 (the find of the fuzzer) is refused", text[-300:])
+rc, text, image, secs = blocks_pack("splash_rle", [("picture0_blocks", "4294967295"), ("last_padded", "true")], drop_raw=True)
+check(rc == 1 and image is None and "1024 MiB" in text and "picture<N>_blocks" in text and secs < 10,
+      "splash_rle: picture0_blocks=4294967295 with the padding to be made is refused before any memory is asked for (the find of CI)", text[-300:])
+rc, text, image, secs = blocks_pack("splash_rle", [("picture0_blocks", "2097153"), ("last_padded", "true")], drop_raw=True)
+check(rc == 1 and image is None and "1025 MiB" in text, "splash_rle: a padding of 1 GiB and 512 bytes is refused (the limit of every image of abr is 1 GiB)", text[-300:])
+rc, text, image, secs = blocks_pack("splash_rle", [("picture0_blocks", "40")])
+check(rc == 0 and image is not None and os.path.getsize(image) == os.path.getsize(os.path.join(GEN, "splash_rle.img")) and
+      struct.unpack_from("<I", open(image, "rb").read(), 20)[0] == 40, "splash_rle: more blocks than the picture takes, for a picture that is as it was: the header names them, nothing is padded", text[-300:])
+rc, text, image, secs = blocks_pack("splash_rle", [("picture0_blocks", "40"), ("last_padded", "true")], drop_raw=True)
+check(rc == 0 and image is not None and os.path.getsize(image) == 512 + 40 * 512 and struct.unpack_from("<I", open(image, "rb").read(), 20)[0] == 40,
+      "splash_rle: the picture that is coded again is padded to the blocks that its header names", text[-300:])
+rc, text, image, secs = blocks_pack("splash_several", [("picture1_blocks", "38")])
+check(rc == 1 and image is None and "picture 1" in text, "splash_several: a picture that is followed by another has to fill its blocks", text[-300:])
+rc, text, image, secs = blocks_pack("splash_several", [("picture1_blocks", "4294967295")], drop_raw=True)
+check(rc == 1 and image is None and "1024 MiB" in text and secs < 10, "splash_several: the same number for the middle picture of a table", text[-300:])
+
+# and the numbers in between, for every picture of every image of Qualcomm's form: what is taken is read again, what is not is said
+fast = int(os.environ.get("ABR_LIVE_MUTANTS", 24)) < 24  # (fewer under wine, where every run of abr starts a process of its own)
+values = ["0", "1", "13", "37", "38", "4294967295", "-1"] if fast else ["0", "1", "2", "12", "13", "36", "37", "38", "100", "20000", "2097153", "4294967295", "4294967296", "-1", "abc"]
+for skeleton in splash_names:
+    folder = blocks_unpacked(skeleton)
+    count = int(manifest_get(folder, "pictures"))
+    for index in sorted({0, count - 1}):
+        key = "picture%d_blocks" % index
+        for value in values:
+            for drop_raw, last_padded in ((False, None), (True, None), (True, "false" if manifest_get(folder, "last_padded") == "true" else "true")):
+                edits = [(key, value)] + ([("last_padded", last_padded)] if last_padded else [])
+                label = "%s: %s=%s%s%s" % (skeleton, key, value, ", raw copies dropped" if drop_raw else "", ", last_padded=" + last_padded if last_padded else "")
+                blocks_judge(label, *blocks_pack(skeleton, edits, drop_raw))
+check(blocks_taken > 10 and blocks_refused > 10, "the numbers of blocks: some are taken and some refused (%d / %d)" % (blocks_taken, blocks_refused))
+
+print("passed %d, failed %d, damaged-image runs %d (died %d), numbers of blocks tried %d (taken %d, refused %d)" % (passed, len(failed), mutations, crash, blocks_cases, blocks_taken, blocks_refused))
 for f in failed:
     print("  -", f)
 sys.exit(1 if failed else 0)

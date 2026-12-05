@@ -1640,7 +1640,9 @@ class Findings:
                 self.write_tar(os.path.join(self.dir, stem + ".tar"), ctx, rel)
             except OSError as e:
                 report += f"\n(the damaged directory could not be saved: {e})\n".encode()
-            with open(os.path.join(self.dir, stem + ".txt"), "w") as f:
+            # (a name from a mutator can hold a byte that is no UTF-8 -- `os.fsdecode` makes a surrogate of it, which the strict encoder of a text
+            # file refuses, and the campaign died with the finding in its hands; the surrogate is written as the escape `\udcXX`)
+            with open(os.path.join(self.dir, stem + ".txt"), "w", encoding="utf-8", errors="backslashreplace") as f:
                 f.write(f"class:     {cls}\nsignature: {sig}\ncommand:   {command}   (abr {' '.join(rel)})\nstatus:    {status}\n")
                 f.write(f"origin:    {origin}\n\n--- what abr said (first 8000 bytes) ---\n")
                 f.write(report[:8000].decode(errors="replace"))
