@@ -2484,6 +2484,10 @@ Step c of the request of 17 Nov: learn from the kernel as much as there is to le
 binaries glued to it, the initramfs built into it, the cryptographic keys, the text metadata -- save all of it in a folder named
 `kernel_info`, and do not use it when the image is built again.
 
+(6 Dec 2026: the key `--no-kernel-info`, which this section describes below, was taken out at the author's request -- the CLI is the five commands and
+`-i`/`-o`, no other key -- and `unpack` always writes `kernel_info/`. What the section says about that key is how it was; the test now checks that the
+key is refused like any unknown one.)
+
 * **What `unpack` does** (`include/abr/kernelinfo.hpp` + `src/kernelinfo.cpp`: the analysis; `src/kernelinfo_out.cpp`: `summary.txt` and the
   files; `include/abr/kallsyms.hpp` + `src/kallsyms.cpp`: the symbol table; `main.cpp`: the calls and `--no-kernel-info`): beside every file
   `kernel` that is plain (its compression taken off, the glued trees cut away) it writes `kernel_info/` -- `summary.txt` (everything in one text,
@@ -2594,7 +2598,7 @@ Point 1 of the request of 25/26 Nov: "is there root in the image: is it patched 
   *Other*: SuperSU's `launch_daemonsu.sh`, `sbin/su`, `init.xposed.rc` are told and do not count as one of the three. Nothing is guessed: Magisk's and KernelSU's versions are not
   told (the image does not hold them as a value).
 * **Where it is wired** (`src/main.cpp`): `unpack` looks at every ramdisk on the threads that write the trees (one report each, put together in a fixed order by `rootinfo::combine`) and
-  at every kernel (the kernel inside a zImage or a bzImage too: `kernelinfo::read_payload`; `--no-kernel-info` does not switch it off), says `root: ...` on one line and writes
+  at every kernel (the kernel inside a zImage or a bzImage too: `kernelinfo::read_payload`), says `root: ...` on one line and writes
   `root_info.txt` only when there is a finding or a note; the file is replaced only when it is abr's (the first line), removed when a new unpack finds nothing, left alone and
   said so when it is somebody else's. The progress plan has a stage `root`. `info` says the same line for boot and vendor_boot images, with a line for each finding, and writes
   nothing. `pack` never reads the file.
@@ -2753,6 +2757,26 @@ seen, and the first positive of the root detection that no test built.
   `ABR_REQUIRE_ORACLES` is there; the check of dtc runs on the test sources of dtc too (`dtc_live`: 1200 checks in the CI, 474 here, where those sources are not at hand). The local run has the 11 checks of the real
   images (those are not in the repository). The local log names the judges it did without (`futility`, `sony_dump`, `elftool`; no real Magisk or KernelPatch).
 
+### The release (6 Dec 2026)
+
+* `main` was brought to the branch by a fast-forward (112 commits, `f6f5258` -> `b03ad0d`); the CI of that push, run 47608700196, is green on all six jobs
+  (564 passed and 0 failed with g++-14, clang-20 and ASan+UBSan, 563 for arm64 under qemu-user, 561 for Windows under wine, android-arm64 builds; the
+  `release` job is skipped, as it is on any push that is not a tag).
+* A release is a tag `v<version>` (what `abr version` says: `1.YYYYMMDD.N`, the date of the commit and the number of that day's commits in its history).
+  `.github/workflows/build.yml` has the job `release`: after every other job has passed on the tagged commit it publishes the three binaries, `SHA256SUMS`,
+  `LICENSE` and `THIRD_PARTY_NOTICES.md`, with the section of `CHANGELOG.md` headed by the version as the text.
+* **`v1.20261206.1`** (on `b03ad0d`) is the first release. The tag was made by the author: the session that wrote the commit could not push a tag (HTTP 403)
+  or make a ref through the API (the proxy: "Write access to this GitHub API path is not permitted through this proxy"), and nothing was done to get around
+  that. The run of the tag, 47617101303, passed all six jobs and the `release` job, which ran for the first time there: the page has `abr-linux-x86_64`
+  (6446672 bytes), `abr-android-arm64` (4136032), `abr-windows-x86_64.exe` (5089280), `SHA256SUMS`, `LICENSE` and `THIRD_PARTY_NOTICES.md`; its text is the
+  section of `CHANGELOG.md`; the sums that the job printed are the digests that the API gives for the three binaries; the job's own check said "tag:
+  1.20261206.1; abr-linux-x86_64 version: 1.20261206.1".
+* The key `--no-kernel-info` of that release was taken out at the author's request (see the section on `kernel_info/`): the commit that does it has the
+  version `1.20261206.2`, and `CHANGELOG.md` has a section for that version above the one of `.1` (what changed, then the whole description: the page of
+  the latest release has to tell what `abr` is; the section of `.1` stays as it was published).
+  Local checks of that commit: the unit groups `kinfo`, `kernel`, `layout` and `console`, `kinfo_live.py` (2638 checks, 0 failed, with the real images)
+  and the full matrix (553 passed, 0 failed, with the 11 real images; `futility`, `sony_dump`, `elftool` and the real Magisk and KernelPatch packages were not at hand).
+
 ## Next steps (in order)
 
 1. The user's requests of 17 Nov 2026, in this order (one commit per step; narrow checks while they are built, then the one full run):
@@ -2769,9 +2793,10 @@ seen, and the first positive of the root detection that no test built.
    write of the manifest block that `pack` rewrites.
 4. Not done, on purpose: CPIO odc/binary as trees and hard links, `loki patch`.
 
-CI status of the branch: the newest run is 47531556884 (commit `75cbe11`, 5 Dec 2026): all six jobs green -- 564 passed and 0 failed on
-x86-64 (g++-14, clang-20, ASan+UBSan with a fuzz run of 5782 runs and no finding), 563 for arm64 under qemu-user (1 skipped), 561 for Windows under wine (2 skipped); android-arm64
-only builds. Before it: 45538836538 (commit `4f140c9`, 25 Nov) was red in two jobs -- the ASan+UBSan job (the unit group `kernel` read past its own vector; the fuzzer's
+CI status of the branch: the newest runs are 47617101303 (the tag `v1.20261206.1`, commit `b03ad0d`, 6 Dec 2026, with the `release` job after the six) and 47608700196
+(the push of the same commit to `main`): all six jobs green in both -- 564 passed and 0 failed on x86-64 (g++-14, clang-20, ASan+UBSan with a fuzz run of 5782 runs and no
+finding), 563 for arm64 under qemu-user (1 skipped), 561 for Windows under wine (2 skipped); android-arm64 only builds. Before them: 47531556884 (commit `75cbe11`, 5 Dec),
+the same six jobs and the same numbers; 45538836538 (commit `4f140c9`, 25 Nov) was red in two jobs -- the ASan+UBSan job (the unit group `kernel` read past its own vector; the fuzzer's
 `allocation-size-too-big`) and Windows (one QCDT message that showed a path with a doubled backslash), see "What the CI of 25 Nov showed"; 44457320265 (19 Nov) and 44227684664 (18 Nov) were green on
 all six jobs, 44186529977 (17 Nov) was red, and 44000758114 (commit `2cfef05`, 16 Nov) was green with 535 passed and 0 failed on x86-64, 534 for arm64 under qemu-user. Before those:
 40763274252 (commit `ee11ff0`) had five jobs green and the fuzz step of the ASan job red (a `terminal` finding, fixed

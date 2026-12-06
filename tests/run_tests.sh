@@ -8084,7 +8084,7 @@ fi
 # programs; `pack` must never read the folder; the real kernels of ABR_REAL_IMAGES are judged by themselves (the address of linux_proc_banner against the banner
 # that abr found, __initramfs_start against the initramfs, the config against zlib). A program that is not there is a SKIP line of the log, and a failure in the CI.
 rm -rf lv_kinfo_work
-live_driver "kernel_info/: every piece of a kernel judged by cpio, openssl, dtc, readelf and zlib; boot images, uImage, FIT, Sony ELF, KRNL and OSIP; every kallsyms layout; pack never reads the folder; replacing, --no-kernel-info and foreign folders; threads; damaged kernels; real kernels" \
+live_driver "kernel_info/: every piece of a kernel judged by cpio, openssl, dtc, readelf and zlib; boot images, uImage, FIT, Sony ELF, KRNL and OSIP; every kallsyms layout; pack never reads the folder; replacing, the refused --no-kernel-info and foreign folders; threads; damaged kernels; real kernels" \
     lv_kinfo.log python3 -I "$TOOLS/kinfo_live.py" "$ABR" lv_kinfo_work "${ABR_REAL_IMAGES:--}"
 grep -h '^SKIP' lv_kinfo.log 2>/dev/null || true
 [ -n "${ABR_REAL_IMAGES:-}" ] || echo "note: no real kernel was tried (ABR_REAL_IMAGES is not set)"

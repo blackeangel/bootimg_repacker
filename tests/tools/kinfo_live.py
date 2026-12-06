@@ -12,7 +12,7 @@ uImage and a FIT with two kernels (made by `mkimage`), a Sony ELF, a Rockchip KR
     written, a certificate says what `openssl x509` says of it, an archive is listed by `cpio -t` and its folder holds the files that were archived, a
     tree is compiled back by `dtc` to the blob that was in the kernel, an ELF file is read by `readelf`
   * `pack` never reads kernel_info/: the image comes back byte for byte with the folder there, gone, changed, replaced by a file or by a FIFO
-  * unpacking again replaces what abr wrote before (and only that), `--no-kernel-info` writes nothing and removes what an earlier unpack wrote, a folder
+  * unpacking again replaces what abr wrote before (and only that), `--no-kernel-info` is refused like any unknown key, a folder
     that is somebody's is not touched, the second kernel of an image is kernel_info_2
   * archives in a kernel -- tar (GNU, pax, ustar, old), zip (deflate, stored, bzip2, zip64, LZMA), ar, cpio, as they lie and inside xz, gzip, bzip2, zstd, lz4
     and lzop streams (also one inside another), all made by the real programs -- are written under the name of what they are (`.tar`, `.zip`, `.a`, not
@@ -759,26 +759,23 @@ def main():
         a, b = tree_of(info), tree_of(saved)
         live.check(a == b, "unpack again: kernel_info/ is what the first unpack wrote, file for file", sorted(set(a) ^ set(b))[:6])
 
-        # --- --no-kernel-info: nothing is written, and what an earlier unpack wrote is gone
-        text = unpack(image, out, "--no-kernel-info")
-        live.check(not os.path.exists(info), "--no-kernel-info: an earlier kernel_info/ is removed")
-        live.check("kernel_info:" not in text, "--no-kernel-info: nothing is said about kernel_info", text[:200])
-        live.check(os.path.isfile(os.path.join(out, "kernel")) and os.path.isdir(os.path.join(out, "ramdisk")), "--no-kernel-info: the rest is unpacked")
-        pack_same(out, image, "boot image unpacked with --no-kernel-info")
+        # --- there is no switch for the folder: the key of an earlier version is an unknown option, and it changes nothing
+        before = tree_of(info)
         out2 = live.fresh("plain_out2")
-        unpack(image, out2, "--no-kernel-info")
-        live.check(not any(n.startswith("kernel_info") for n in os.listdir(out2)), "--no-kernel-info: a new folder has no kernel_info")
+        text = unpack(image, out2, "--no-kernel-info", expect=1)
+        live.check("unknown option" in text and "--no-kernel-info" in text, "--no-kernel-info: refused as an unknown option", text[:200])
+        live.check(not os.path.lexists(out2), "--no-kernel-info: nothing is written, not even the output folder")
+        live.check(tree_of(info) == before, "--no-kernel-info: the folder of an earlier unpack is not touched")
 
-        # --- a folder that is somebody's
+        # --- a folder that is somebody's (the one abr wrote is taken away first: it is the README.txt of abr in it that makes a folder abr's)
         theirs = os.path.join(out, "kernel_info")
+        shutil.rmtree(theirs)
         os.makedirs(theirs)
         write(os.path.join(theirs, "notes.txt"), b"my notes about this kernel\n")
         text = unpack(image, out)
         live.check(os.listdir(theirs) == ["notes.txt"] and read(os.path.join(theirs, "notes.txt")) == b"my notes about this kernel\n", "a foreign kernel_info/ is not touched")
         live.check("kernel_info is there already and was not made by abr" in text, "a foreign kernel_info/ is said to be there", text[:300])
         pack_same(out, image, "boot image next to a foreign kernel_info/")
-        unpack(image, out, "--no-kernel-info")
-        live.check(os.listdir(theirs) == ["notes.txt"], "--no-kernel-info does not remove a foreign kernel_info/")
 
         # --- the threads change nothing
         outs = {}

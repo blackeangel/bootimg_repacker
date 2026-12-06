@@ -658,8 +658,7 @@ void record_component(Manifest& m, const std::string& prefix, const std::string&
 
 // kernel_info/ (abr/kernelinfo.hpp): everything that can be learned from the kernel -- its symbols, its configuration, the initramfs and the
 // certificates inside it, the files that are linked into it -- as files to read. It is information only: pack never reads it, and a failure
-// here is a note, never an error of the unpack. `unpack --no-kernel-info` clears this.
-bool g_kernel_info = true;
+// here is a note, never an error of the unpack. There is no switch for it: the folder is part of every unpack.
 
 // root_info.txt (abr/rootinfo.hpp): is the image patched by Magisk, KernelSU or APatch, and by what. What an unpack finds in the ramdisks and the kernels of the image
 // is collected in g_root as they are saved, and told once, when the unpack is over (save_root_info). It is information only, as kernel_info/ is: pack never reads it,
@@ -732,29 +731,27 @@ void save_kernel_info(const fs::path& dir, const std::vector<KernelForInfo>& ker
     }
     // (the report that a kernel's folder is made of is what root detection looks in as well, when there is one: the symbols and the configuration are found once)
     std::vector<std::optional<kernelinfo::Report>> analysed(kernels.size());
-    if (g_kernel_info) {
-        for (size_t n = 0; n < kernels.size(); ++n) {
-            if (!kernels[n].plain) continue;
-            const std::string folder = kernel_info_folder(n);
-            if (theirs.count(folder)) {
-                note(folder + " is there already and was not made by abr: the information about the kernel is not written");
-                continue;
-            }
-            const fs::path where = dir / folder;
-            progress::enter("kernel_info", kernels[n].plain->size());
-            const progress::Activity doing(folder + "/");
-            try {
-                kernelinfo::Report r = kernelinfo::analyze(*kernels[n].plain);
-                r.container = kernels[n].container;
-                analysed[n] = std::move(r);
-                kernelinfo::write(*analysed[n], where);
-                std::cout << folder << ": " << kernelinfo::one_line(*analysed[n]) << " -> " << shown(where.generic_string() + "/") << "\n";
-            } catch (const std::exception& e) {
-                fs::remove_all(where, ec);
-                note(std::string("the information about the kernel could not be written: ") + e.what());
-            }
-            progress::advance(kernels[n].plain->size());
+    for (size_t n = 0; n < kernels.size(); ++n) {
+        if (!kernels[n].plain) continue;
+        const std::string folder = kernel_info_folder(n);
+        if (theirs.count(folder)) {
+            note(folder + " is there already and was not made by abr: the information about the kernel is not written");
+            continue;
         }
+        const fs::path where = dir / folder;
+        progress::enter("kernel_info", kernels[n].plain->size());
+        const progress::Activity doing(folder + "/");
+        try {
+            kernelinfo::Report r = kernelinfo::analyze(*kernels[n].plain);
+            r.container = kernels[n].container;
+            analysed[n] = std::move(r);
+            kernelinfo::write(*analysed[n], where);
+            std::cout << folder << ": " << kernelinfo::one_line(*analysed[n]) << " -> " << shown(where.generic_string() + "/") << "\n";
+        } catch (const std::exception& e) {
+            fs::remove_all(where, ec);
+            note(std::string("the information about the kernel could not be written: ") + e.what());
+        }
+        progress::advance(kernels[n].plain->size());
     }
     check_kernels_for_root(kernels, analysed);
 }
@@ -6971,7 +6968,7 @@ void usage(std::ostream& os, int columns) {
     paragraph("A kernel is looked into as far as it goes: the device trees behind it are sources (kernel_dtb/*.dts; data_dtb/*.dts in a uImage), and what the kernel says "
               "about itself is written to the folder kernel_info/ -- its symbol table (kallsyms.txt), build configuration (config), initramfs, "
               "certificates and keys, the files linked into it, the version and the build, all told in summary.txt. That folder is "
-              "information only: pack never reads it. `unpack --no-kernel-info` leaves it out.");
+              "information only: pack never reads it.");
     os << "\n";
     paragraph("Whether the image is rooted -- patched by Magisk, KernelSU or APatch -- is looked for in its ramdisks and kernels by what each of the three "
               "leaves there (not by a name that happens to be somewhere), told on a line of unpack and of info, and written to root_info.txt when something is "
@@ -7011,7 +7008,6 @@ void usage(std::ostream& os, int columns) {
 struct IoArgs {
     std::optional<std::string> input;
     std::optional<std::string> output;
-    bool no_kernel_info = false;  // unpack --no-kernel-info
 };
 
 bool is_io_option(const std::string& a) { return a == "-i" || a == "--input" || a == "-o" || a == "--output"; }
@@ -7034,10 +7030,6 @@ IoArgs parse_io(const std::string& command, const std::vector<std::string>& args
         }
         const bool is_in = option == "-i" || option == "--input";
         const bool is_out = option == "-o" || option == "--output";
-        if (option == "--no-kernel-info" && command == "unpack" && !has_value) {
-            io.no_kernel_info = true;
-            continue;
-        }
         if (!is_in && !is_out) {
             if (args[i].size() > 1 && args[i][0] == '-') throw UsageError("unknown option " + shown(args[i]));
             bare.push_back(args[i]);
@@ -7147,7 +7139,6 @@ int main(int argc, char** argv) {
             if (!io.output && fs::exists(outdir) && !(fs::is_directory(outdir) && fs::is_empty(outdir)))
                 throw FormatError(shown(outdir.string()) + " is there already: unpack does not write into a folder it chose itself when it is not empty. "
                                   "Take another with -o, or -o " + shown(outdir.string()) + " to unpack into this one");
-            g_kernel_info = !io.no_kernel_info;
             do_unpack(in, outdir);
         } else if (cmd == "pack") {
             const IoArgs io = parse_io(cmd, args, true);

@@ -145,8 +145,7 @@ std::string readme() {
       << "  binaries/       the other files that lie inside the kernel: device trees (.dtb and .dts), ELF files, compressed streams (decompressed), archives.\n"
       << "                  A file has the extension that its content says (a stream that turns out to be a tar is .tar, not .bin). An archive that abr reads\n"
       << "                  (tar, zip, ar, cpio) is also a folder with a .meta, as the initramfs is: what it holds, with the owner, the mode and the time\n\n"
-      << "abr unpacks again over this folder: it is replaced (only a folder that begins with this text is, never one that is somebody's).\n"
-      << "`abr unpack --no-kernel-info` leaves it out.\n";
+      << "abr unpacks again over this folder: it is replaced (only a folder that begins with this text is, never one that is somebody's).\n";
     return o.str();
 }
 

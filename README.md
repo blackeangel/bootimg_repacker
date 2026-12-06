@@ -101,7 +101,7 @@ one file per component (kernel, ramdisk, dtb, ...) into the output
 directory. Edit whatever you need to, then `pack`. What a component holds is taken out as far as it goes: a ramdisk becomes a folder, the
 device trees (those glued behind a kernel too) become `.dts` sources, and what the kernel says about itself -- the symbol table, the build
 configuration, the initramfs inside it, the certificates and keys -- is written to `kernel_info/`, which is information only (`pack` never reads
-it; `unpack --no-kernel-info` leaves it out), see *What the kernel says about itself* below. Whether the image is **rooted** -- patched by Magisk,
+it), see *What the kernel says about itself* below. Whether the image is **rooted** -- patched by Magisk,
 KernelSU or APatch -- is looked for in every ramdisk and kernel, told on one line (`root: ...`) and, when there is something to tell, written to
 `root_info.txt`; `info` tells it too, see *Is the image rooted?* below.
 
@@ -958,8 +958,7 @@ in the unit test, and the tests read what `abr` writes the way u-boot does.
 `unpack` looks into a kernel as far as it goes. The compression is the first layer (the ramdisk and the kernel are decompressed, the trees glued behind
 the kernel are `kernel_dtb/*.dts`); behind it a kernel carries a good deal that a person wants to read, and all of it is written to a folder beside
 the file `kernel`: `kernel_info/`. It is **information only**. `pack` never reads it: the folder can be deleted, edited, replaced by a file or by
-anything else, and the image comes back the same byte for byte (the tests do all of these); the manifest never mentions it. `unpack --no-kernel-info`
-leaves it out, and removes one that an earlier unpack wrote. `abr` replaces only a folder that it made (the first line of `README.txt` says so): a
+anything else, and the image comes back the same byte for byte (the tests do all of these); the manifest never mentions it. `abr` replaces only a folder that it made (the first line of `README.txt` says so): a
 `kernel_info/` that is somebody else's is not touched, and `unpack` says that it is there already and was not made by `abr`. An image with more than one
 kernel (a FIT, ...) has `kernel_info/`, `kernel_info_2/`, ... in the order of its kernels. The kernels of boot and recovery images, uImage, FIT,
 Sony ELF, Rockchip KRNL and Intel OSIP images are all looked at; a kernel that has no header `abr` knows is searched as a whole, and `summary.txt` says
@@ -979,8 +978,7 @@ What is in it:
 | `README.txt` | what the folder is |
 
 The offsets in `summary.txt` and in the names of the files of `binaries/` and `certs/` are offsets in the file `kernel` (in `payload.bin` for a
-`zImage` or `bzImage`), so that `dd` or a hex editor finds a piece where the text says. `--no-kernel-info` is for the one who does not want the folder;
-the threads look through the kernel in parallel and the result never depends on how many there are.
+`zImage` or `bzImage`), so that `dd` or a hex editor finds a piece where the text says. The threads look through the kernel in parallel and the result never depends on how many there are.
 
 **Files inside the kernel, and what they are called.** A piece is found by what it is made of -- an ELF header whose tables fit inside the kernel, a
 device tree whose header holds together, a stream of a codec that decompresses to its end with the checksum it carries, an archive that its own
@@ -1034,7 +1032,7 @@ root: no Magisk, KernelSU or APatch found (looked at: ramdisk, kernel)
 beside the manifest when there is something to tell -- a finding, or a note such as "KP1158 is in the kernel but is not a KernelPatch preset (...)" --
 and nothing when there is not. There is no switch for it: the look is part of every `unpack` (the ramdisks are looked at on the threads that write
 their folders, the kernels on the threads of `kernel_info/`, and the result never depends on how many there are; a zImage or a bzImage is looked at inside, as
-`kernel_info/` does it, and `--no-kernel-info` does not turn this off). Like `kernel_info/` it is **information only**: `pack` never reads it, the file can be
+`kernel_info/` does it). Like `kernel_info/` it is **information only**: `pack` never reads it, the file can be
 edited, deleted or replaced by a directory and the image comes back the same byte for byte (the tests do all of these). `abr` replaces only a file that it
 wrote (its first line says so), removes one of its own when a new `unpack` finds nothing -- it would say what is not there --, and leaves a `root_info.txt`
 that is somebody else's alone, saying so.
@@ -1648,7 +1646,7 @@ read what `abr` wrote with readers of their own. `livelib.py` is their harness: 
   gives the serial, the dates, the key and the fingerprint that `.txt` says, `dtc` compiles each `.dts` to the blob that was in the kernel,
   `readelf` reads each ELF file; the config, the symbols and the offsets are what the driver wrote. It checks that `pack` gives the same image
   with `kernel_info/` there, gone, edited, replaced by a file or by a FIFO, that unpacking again replaces what `abr` wrote and only that, that
-  `--no-kernel-info` writes nothing, that a foreign folder is left alone, that the second kernel is `kernel_info_2/`, that 1, 2 and 8 threads write the
+  `--no-kernel-info` is refused like any unknown key, that a foreign folder is left alone, that the second kernel is `kernel_info_2/`, that 1, 2 and 8 threads write the
   same folder, and that bytes changed inside every piece of the kernel and a kernel that is cut short never make an unpack fail. The archives have a
   section of their own: a tar (the old format, ustar, GNU, pax), a zip (stored, deflate, bzip2, LZMA, zip64), an `ar` library and a cpio archive, which `tar`,
   `zip`, `7z`, `ar` and `cpio` make of a folder that the driver made -- modes, owners and times of its own, a name of more than a hundred bytes, a UTF-8 name,
