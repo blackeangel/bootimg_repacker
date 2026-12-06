@@ -3,6 +3,7 @@ name: build
 on:
   push:
     branches: [main]
+    tags: ['v*']  # a release: the job `release` at the end of this file
   pull_request:
   workflow_dispatch: {}
 
@@ -440,3 +441,65 @@ jobs:
             dist/abr-android-arm64
             dist/LICENSE
             dist/THIRD_PARTY_NOTICES.md
+
+  # A release is a tag `v<version>` on a commit of main, where <version> is what `abr version` says (1.YYYYMMDD.N, see cmake/AbrVersion.cmake: the date of
+  # the commit and the number of that day's commits in its history). The jobs above run on the tag like on any push; when all of them have passed the suite
+  # (`needs` names every one, the matrix ones with all their legs), this job publishes the binaries they built -- nothing is built again -- with the sums of
+  # the files, the licence and the notices that have to travel with a binary. The text of the release is the part of CHANGELOG.md under the heading of the
+  # version. Run again after a failure (`Re-run failed jobs`), it adds to the release that is there already.
+  release:
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: [linux-x86_64, linux-x86_64-sanitizers, windows-x86_64, linux-arm64-qemu, android-arm64]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: The binaries say the version of the tag
+        run: |
+          ls -l dist
+          want="${GITHUB_REF_NAME#v}"
+          chmod +x dist/abr-linux-x86_64
+          said="$(dist/abr-linux-x86_64 version | head -n 1)"
+          echo "tag: $want; abr-linux-x86_64 version: $said"
+          if [ "$said" != "$want" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME is not the version of the commit that was built ($said): tag the commit as v<the version that abr version says>"
+            exit 1
+          fi
+          # the two that cannot be run here are built from the same commit by the same rule: the version is a string in each of them
+          for f in abr-android-arm64 abr-windows-x86_64.exe; do
+            grep -q -a -F -- "$want" "dist/$f" || { echo "::error::$f does not hold the version $want"; exit 1; }
+          done
+
+      - name: The text of the release (CHANGELOG.md)
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          awk -v want="$want" '
+            /^## / { if (found) exit; if ($2 == want) { found = 1; next } }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section headed '## $want'"
+            exit 1
+          fi
+          cat notes.md
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          files="abr-linux-x86_64 abr-android-arm64 abr-windows-x86_64.exe"
+          sha256sum $files > SHA256SUMS
+          cat SHA256SUMS
+          files="$files SHA256SUMS LICENSE THIRD_PARTY_NOTICES.md"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber $files
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --notes-file ../notes.md
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "abr ${GITHUB_REF_NAME#v}" --notes-file ../notes.md $files
+          fi

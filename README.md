@@ -8,6 +8,15 @@ the secure-boot (MBN) images. It is built for Linux, Windows and Android (arm64-
 `avbtool`, `dtc`, no shell: every codec, hash, signature scheme and archive format is inside the one file, and so are the
 public test keys it signs with, so a single file is all there is to copy.
 
+
+## Download
+
+The [releases](https://github.com/blackeangel/bootimg_repacker/releases) have one file for each platform -- `abr-linux-x86_64`,
+`abr-android-arm64` and `abr-windows-x86_64.exe` -- with `SHA256SUMS`, `LICENSE` and `THIRD_PARTY_NOTICES.md`. They are the binaries that the CI
+built on the tagged commit, published only after all of its jobs had passed the test suite there; `abr version` says the version of the tag
+(`1.YYYYMMDD.N`, see *Version* below). Nothing else has to be installed; on Linux and Android `chmod +x` the file first. What is in each release is
+in `CHANGELOG.md`.
+
 ## Supported formats
 
 One parser per **container format**, since several of the requested
