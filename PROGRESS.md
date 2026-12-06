@@ -2776,6 +2776,17 @@ seen, and the first positive of the root detection that no test built.
   the latest release has to tell what `abr` is; the section of `.1` stays as it was published).
   Local checks of that commit: the unit groups `kinfo`, `kernel`, `layout` and `console`, `kinfo_live.py` (2638 checks, 0 failed, with the real images)
   and the full matrix (553 passed, 0 failed, with the 11 real images; `futility`, `sony_dump`, `elftool` and the real Magisk and KernelPatch packages were not at hand).
+* **`v1.20261206.2`** (on `03e780a`, which is `main` and the branch) is the second release; its page is titled `Same fix`, the author's words. The tag was made by the
+  author too: `git push origin v1.20261206.2` from this session was refused again (HTTP 403), and nothing was done about that. The run of the tag, 47663198050,
+  passed all six jobs and `release` (564 passed and 0 failed with g++-14, clang-20 and ASan+UBSan -- the fuzz of the repack there: 5765 runs, 0 findings --, 563 for
+  arm64 under qemu-user, 561 for Windows under wine). The page has `abr-linux-x86_64` (6446672 bytes, sha256 `fc896bcc...`), `abr-android-arm64` (4135672,
+  `4679b1af...`), `abr-windows-x86_64.exe` (5088256, `70873d05...`), `SHA256SUMS`, `LICENSE` and `THIRD_PARTY_NOTICES.md`; the sums that the job printed are the digests
+  that the API gives; the job's own check said "tag: 1.20261206.2; abr-linux-x86_64 version: 1.20261206.2"; the text of the page is the section of `CHANGELOG.md`.
+* The run of the push of `03e780a` to `main`, 47662381282: five jobs green at once. Its Windows job was slow, not stuck: that runner needed more than 70 minutes
+  for the suite that the run of the tag did in 13 (the live drivers took 5 to 20 minutes each and the log went on with PASS lines). The log of a running job cannot
+  be read through the API, so it looked like a hang; the session cancelled the run about seven seconds after `dtc_live` had passed, read the log, saw that it was slow,
+  and ran the job again: attempt 2 passed (561 passed, 0 failed, 2 skipped, 13 minutes). A job that is only slow is not to be cancelled; the workflow sets no
+  `timeout-minutes`, so a real hang would stop only after the six hours that GitHub allows.
 
 ## Next steps (in order)
 
@@ -2793,10 +2804,11 @@ seen, and the first positive of the root detection that no test built.
    write of the manifest block that `pack` rewrites.
 4. Not done, on purpose: CPIO odc/binary as trees and hard links, `loki patch`.
 
-CI status of the branch: the newest runs are 47617101303 (the tag `v1.20261206.1`, commit `b03ad0d`, 6 Dec 2026, with the `release` job after the six) and 47608700196
-(the push of the same commit to `main`): all six jobs green in both -- 564 passed and 0 failed on x86-64 (g++-14, clang-20, ASan+UBSan with a fuzz run of 5782 runs and no
-finding), 563 for arm64 under qemu-user (1 skipped), 561 for Windows under wine (2 skipped); android-arm64 only builds. Before them: 47531556884 (commit `75cbe11`, 5 Dec),
-the same six jobs and the same numbers; 45538836538 (commit `4f140c9`, 25 Nov) was red in two jobs -- the ASan+UBSan job (the unit group `kernel` read past its own vector; the fuzzer's
+CI status of the branch: the newest runs are 47663198050 (the tag `v1.20261206.2`, commit `03e780a`, 6 Dec 2026, with the `release` job after the six) and 47662381282
+(the push of the same commit to `main`; its Windows job was run again, see "The release"): all six jobs green in both -- 564 passed and 0 failed on x86-64 (g++-14, clang-20,
+ASan+UBSan with fuzz runs of 5765 and 5785 and no finding), 563 for arm64 under qemu-user (1 skipped), 561 for Windows under wine (2 skipped); android-arm64 only builds.
+Before them: 47617101303 (the tag `v1.20261206.1`) and 47608700196 (the push to `main`), commit `b03ad0d`, and 47531556884 (commit `75cbe11`, 5 Dec): the same six jobs
+and the same pass counts; 45538836538 (commit `4f140c9`, 25 Nov) was red in two jobs -- the ASan+UBSan job (the unit group `kernel` read past its own vector; the fuzzer's
 `allocation-size-too-big`) and Windows (one QCDT message that showed a path with a doubled backslash), see "What the CI of 25 Nov showed"; 44457320265 (19 Nov) and 44227684664 (18 Nov) were green on
 all six jobs, 44186529977 (17 Nov) was red, and 44000758114 (commit `2cfef05`, 16 Nov) was green with 535 passed and 0 failed on x86-64, 534 for arm64 under qemu-user. Before those:
 40763274252 (commit `ee11ff0`) had five jobs green and the fuzz step of the ASan job red (a `terminal` finding, fixed
