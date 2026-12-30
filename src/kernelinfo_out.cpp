@@ -45,6 +45,12 @@ std::string bytes_text(uint64_t n) {
     return s;
 }
 
+// "64-bit ARM64"; empty when nothing tells the architecture
+std::string arch_text(unsigned bits, const std::string& arch) {
+    if (arch.empty()) return {};
+    return (bits ? std::to_string(bits) + "-bit " : std::string()) + arch;
+}
+
 // The text of a label of summary.txt, in a column: at least one blank follows it, however long it is.
 constexpr size_t kLabelColumn = 20;  // the longest label of a header (relocatable_kernel, kernel_alignment) and two blanks
 
@@ -192,6 +198,7 @@ std::string render_summary(const Report& r, const std::vector<Folder>* folders) 
     } else {
         const Banner& b = r.banners[0];
         o << "  " << left("release", kLabelColumn) << b.release << "\n";
+        if (const std::string a = arch_text(r.bits, r.arch); !a.empty()) o << "  " << left("architecture", kLabelColumn) << a << "\n";
         if (!b.builder.empty()) o << "  " << left("built by", kLabelColumn) << b.builder << "\n";
         if (!b.compiler.empty()) o << "  " << left("compiler", kLabelColumn) << b.compiler << "\n";
         if (!b.build.empty()) o << "  " << left("build", kLabelColumn) << b.build << "\n";
@@ -297,6 +304,22 @@ std::string render_summary(const Report& r, const std::vector<Folder>* folders) 
 }  // namespace
 
 std::string summary(const Report& r) { return render_summary(r, nullptr); }
+
+std::vector<Field> identity_lines(const Identity& id) {
+    std::vector<Field> lines;
+    if (!id.release.empty()) lines.push_back({"linux", id.release});
+    if (std::string a = arch_text(id.bits, id.arch); !a.empty()) {
+        if (id.kind != Kind::Unknown) a += std::string(" (") + kind_name(id.kind) + ")";
+        lines.push_back({"arch", std::move(a)});
+    }
+    if (!id.compiler.empty()) lines.push_back({"compiler", id.compiler});
+    if (!id.build.empty() || !id.builder.empty()) {
+        std::string built = id.build;
+        if (!id.builder.empty()) built += (built.empty() ? "by " : " (by ") + id.builder + (built.empty() ? "" : ")");
+        lines.push_back({"built", std::move(built)});
+    }
+    return lines;
+}
 
 std::string one_line(const Report& r) {
     std::string s;

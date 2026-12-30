@@ -5,6 +5,12 @@ The version of `abr` is `1.YYYYMMDD.N`: the date (UTC) of the commit that is bui
 they are published only when all six jobs (Linux x86-64 with g++-14 and with clang-20, the ASan+UBSan build with a fuzz run, Windows under wine,
 arm64 under qemu-user, Android arm64) have passed there -- and, as its text, the part of this file under the heading of the version.
 
+## Unreleased
+
+**The kernel at a glance.** `unpack` says, under its `kernel_info:` line, and `info` says for every image with a kernel: the release (`linux:`), the architecture
+and bitness (`arch: 64-bit ARM64 (arm64 Image)`), the compiler (`compiler:`) and the build and builder (`built:`). `kernel_info/summary.txt` has the line
+`architecture` in its VERSION section.
+
 ## 1.20261206.2 -- 2026-12-06
 
 **Changed since 1.20261206.1.** The key `--no-kernel-info` is taken out: the command line is the five commands with `-i` and `-o` and no other

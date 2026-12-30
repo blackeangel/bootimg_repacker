@@ -98,6 +98,8 @@ bool all_bytes(const uint8_t* p, size_t n, uint8_t value) {
 struct Probe {
     Kind kind = Kind::Unknown;
     std::vector<Field> header;
+    std::string_view arch;    // what the header itself tells of the architecture (empty: nothing)
+    unsigned bits = 0;        // 64 or 32 (0: the header does not tell)
     size_t end = 0;           // where the image ends according to its header (0: it does not say)
     size_t payload_at = 0;    // a bzImage: where the compressed kernel is
     size_t payload_len = 0;
@@ -117,6 +119,8 @@ Probe probe(const Bytes& d) {
     Probe p;
     if (fits(d, 0, 0x40) && std::memcmp(d.data() + 0x38, "ARM\x64", 4) == 0) {
         p.kind = Kind::Arm64Image;
+        p.arch = "ARM64";
+        p.bits = 64;
         const uint64_t text_offset = rd64(d, 8), image_size = rd64(d, 0x10), flags = rd64(d, 0x18);
         add(p, "text_offset", hex(text_offset));
         add(p, "image_size", image_size ? hex(image_size) + " (" + std::to_string(image_size) + " bytes)" : "0 (not stated)");
@@ -127,6 +131,8 @@ Probe probe(const Bytes& d) {
     }
     if (fits(d, 0x28, 8) && (rd32(d, 0x24) == 0x016f2818 || rd32(d, 0x24, true) == 0x016f2818)) {
         p.kind = Kind::ArmZImage;
+        p.arch = "ARM";
+        p.bits = 32;
         const bool be = rd32(d, 0x24) != 0x016f2818;
         const uint32_t start = rd32(d, 0x28, be), end = rd32(d, 0x2c, be);
         add(p, "byte_order", be ? "big endian" : "little endian");
@@ -151,7 +157,12 @@ Probe probe(const Bytes& d) {
             add(p, "kernel_alignment", hex(rd32(d, 0x230)));
             add(p, "relocatable_kernel", d[0x234] ? "yes" : "no");
         }
-        if (version >= 0x020c) add(p, "xloadflags", hex(rd16(d, 0x236)));
+        if (version >= 0x020c) {
+            const uint16_t xloadflags = rd16(d, 0x236);
+            add(p, "xloadflags", hex(xloadflags));
+            p.bits = (xloadflags & 1) ? 64 : 32;  // XLF_KERNEL_64: the kernel has the 64-bit entry point
+            p.arch = p.bits == 64 ? "x86-64" : "x86";
+        }
         if (version >= 0x0206) add(p, "cmdline_size", std::to_string(rd32(d, 0x238)));
         if (version >= 0x020a) {
             add(p, "pref_address", hex(rd64(d, 0x258)));
@@ -169,6 +180,7 @@ Probe probe(const Bytes& d) {
     }
     if (fits(d, 0x38, 4) && std::memcmp(d.data() + 0x38, "RSC\x05", 4) == 0) {
         p.kind = Kind::RiscvImage;
+        p.arch = "RISC-V";  // (32 and 64 bit kernels have the same header)
         const uint64_t image_size = rd64(d, 0x10);
         add(p, "text_offset", hex(rd64(d, 8)));
         add(p, "image_size", hex(image_size));
@@ -184,7 +196,10 @@ Probe probe(const Bytes& d) {
         add(p, "class", d[4] == 2 ? "ELF 64-bit" : "ELF 32-bit");
         add(p, "byte_order", be ? "big endian" : "little endian");
         add(p, "type", std::to_string(rd16(d, 16, be)));
-        add(p, "machine", std::to_string(rd16(d, 18, be)));
+        const uint16_t machine = rd16(d, 18, be);
+        add(p, "machine", std::to_string(machine));
+        p.bits = d[4] == 2 ? 64 : 32;
+        p.arch = machine == 183 ? "ARM64" : machine == 40 ? "ARM" : machine == 62 ? "x86-64" : machine == 3 ? "x86" : machine == 243 ? "RISC-V" : machine == 8 ? "MIPS" : "";
         add(p, "entry", hex(d[4] == 2 ? rd64(d, 24, be) : rd32(d, 24, be)));
         return p;
     }
@@ -1021,6 +1036,57 @@ std::string describe_bytes(const uint8_t* p, size_t n) {
     return s;
 }
 
+// -------------------------------------------------------------------------------------------------------- the architecture --
+
+bool has_text(const Bytes& d, std::string_view what) {
+    bool found = false;
+    each_match(d, what, 0, [&](size_t) {
+        found = true;
+        return false;
+    });
+    return found;
+}
+
+// The architecture and the bitness of the kernel: what its header says; else the header of what is inside (the ELF of a bzImage), the configuration, the vermagic,
+// the compiler of the banner, the names of the sources that are left in the kernel. `flat` is the kernel that the banner and the configuration of `r` are of.
+void tell_arch(Report& r, const Probe& p, const Bytes& flat, bool compressed) {
+    const auto set = [&](std::string_view arch, unsigned bits) {
+        if (r.arch.empty()) r.arch = arch;
+        if (r.bits == 0 && r.arch == arch) r.bits = bits;
+    };
+    set(p.arch, p.bits);
+    if (compressed) {
+        const Probe inner = probe(flat);
+        if (!inner.arch.empty()) set(inner.arch, inner.bits);
+    }
+    const auto told = [&] { return !r.arch.empty() && r.bits != 0; };
+    if (!told() && r.config) {
+        // "# Linux/arm64 5.4.125 Kernel Configuration"
+        constexpr std::string_view lead = "# Linux/";
+        const std::string_view title = r.config->title;
+        if (title.starts_with(lead)) {
+            const std::string_view dir = title.substr(lead.size(), title.find(' ', lead.size()) - lead.size());
+            const bool wide = r.config->text.find("\nCONFIG_64BIT=y\n") != std::string::npos;
+            if (dir == "arm64") set("ARM64", 64);
+            else if (dir == "arm") set("ARM", 32);
+            else if (dir == "x86_64") set("x86-64", 64);
+            else if (dir == "x86") set(wide ? "x86-64" : "x86", wide ? 64u : 32u);
+            else if (dir == "riscv") set("RISC-V", wide ? 64u : 32u);
+            else if (dir == "mips") set("MIPS", wide ? 64u : 32u);
+        }
+    }
+    if (!told()) {
+        const std::string_view compiler = r.banners.empty() ? std::string_view() : std::string_view(r.banners[0].compiler);
+        if (r.vermagic.ends_with(" aarch64") || compiler.find("aarch64") != std::string_view::npos) set("ARM64", 64);
+        else if (r.vermagic.find(" ARMv") != std::string::npos || compiler.find("arm-linux-") != std::string_view::npos) set("ARM", 32);
+        else if (compiler.find("x86_64") != std::string_view::npos) set("x86-64", 64);
+    }
+    if (!told()) {
+        if (has_text(flat, "arch/arm64/")) set("ARM64", 64);
+        else if (has_text(flat, "arch/arm/")) set("ARM", 32);
+    }
+}
+
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------------- the report --
@@ -1035,6 +1101,43 @@ const char* kind_name(Kind kind) {
         case Kind::Elf: return "ELF (vmlinux)";
     }
     return "kernel";
+}
+
+Identity identity(const Report& r) {
+    Identity id;
+    id.kind = r.kind;
+    id.arch = r.arch;
+    id.bits = r.bits;
+    if (!r.banners.empty()) {
+        const Banner& b = r.banners[0];
+        id.release = b.release;
+        id.builder = b.builder;
+        id.compiler = b.compiler;
+        id.build = b.build;
+    } else {
+        // a bzImage says its release in its header as well: "5.15.0 (user@host) #1 SMP ..."
+        for (const Field& f : r.header)
+            if (f.name == "kernel_version") id.release = f.value.substr(0, f.value.find(' '));
+    }
+    return id;
+}
+
+Identity read_identity(const Bytes& kernel) {
+    Report r;
+    r.size = kernel.size();
+    try {
+        const Probe p = probe(kernel);
+        r.kind = p.kind;
+        r.header = p.header;
+        r.payload = find_payload(kernel, p);
+        const Bytes& flat = r.payload ? r.payload->plain : kernel;
+        find_text(flat, r);
+        r.config = find_config(flat);
+        tell_arch(r, p, flat, r.payload.has_value());
+    } catch (...) {
+        // what was found stays
+    }
+    return identity(r);
 }
 
 std::optional<Config> read_config(const Bytes& kernel) {
@@ -1108,6 +1211,8 @@ Report analyze(const Bytes& kernel) {
         for (Embedded& x : streams) r.embedded.push_back(std::move(x));
         for (Embedded& x : archives) r.embedded.push_back(std::move(x));
         std::sort(r.embedded.begin(), r.embedded.end(), [](const Embedded& a, const Embedded& b) { return a.offset < b.offset; });
+
+        tell_arch(r, p, flat, r.payload.has_value());
 
         if (p.end > 0 && p.end < kernel.size()) {
             Tail t;

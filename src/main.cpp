@@ -683,6 +683,27 @@ struct KernelForInfo {
     std::vector<std::string> container;
 };
 
+// What is known of a kernel -- its release, architecture and bitness, compiler and build (abr/kernelinfo.hpp) -- as lines "name: value", the names in a column
+// of `width`. `unpack` and `info` say it the same way.
+void print_kernel_identity(const kernelinfo::Identity& identity, std::string_view indent, size_t width) {
+    for (const kernelinfo::Field& line : kernelinfo::identity_lines(identity)) {
+        std::string name = line.name + ":";
+        name.resize(std::max(width, name.size() + 1), ' ');
+        std::cout << indent << name << shown(line.value) << "\n";
+    }
+}
+
+// `info`, for the formats that say nothing else about their kernel: it is taken out of its wrapper and compression, as `unpack` does it, and said (nothing for a
+// cpio archive: a ramdisk where a kernel may be). It never fails `info`.
+void print_kernel_identity_of(const Bytes& raw, size_t width) {
+    try {
+        const DecodedComponent d = decode_component(raw, "kernel", true, true);
+        if (d.present && !(d.plain.size() >= 5 && std::memcmp(d.plain.data(), "07070", 5) == 0)) print_kernel_identity(kernelinfo::read_identity(d.plain), "", width);
+    } catch (const std::exception& e) {
+        note(std::string("the kernel could not be looked at: ") + e.what());
+    }
+}
+
 KernelForInfo kernel_for_info(const DecodedComponent& k, const Bytes& raw, const std::string& prefix = "kernel") {
     KernelForInfo out;
     if (k.present && !k.plain.empty()) {
@@ -736,6 +757,7 @@ void save_kernel_info(const fs::path& dir, const std::vector<KernelForInfo>& ker
         const std::string folder = kernel_info_folder(n);
         if (theirs.count(folder)) {
             note(folder + " is there already and was not made by abr: the information about the kernel is not written");
+            print_kernel_identity(kernelinfo::read_identity(*kernels[n].plain), "  ", 10);
             continue;
         }
         const fs::path where = dir / folder;
@@ -751,6 +773,7 @@ void save_kernel_info(const fs::path& dir, const std::vector<KernelForInfo>& ker
             fs::remove_all(where, ec);
             note(std::string("the information about the kernel could not be written: ") + e.what());
         }
+        print_kernel_identity(analysed[n] ? kernelinfo::identity(*analysed[n]) : kernelinfo::read_identity(*kernels[n].plain), "  ", 10);
         progress::advance(kernels[n].plain->size());
     }
     check_kernels_for_root(kernels, analysed);
@@ -5995,18 +6018,20 @@ struct RootPart {
     bool kernel = false;
 };
 
-// `info`: is the image rooted -- patched by Magisk, KernelSU or APatch (abr/rootinfo.hpp)? The kernel and the ramdisks are decompressed (on all the threads there
+// `info`: what the kernel is (see print_kernel_identity), and is the image rooted -- patched by Magisk, KernelSU or APatch (abr/rootinfo.hpp)? The kernel and the ramdisks are decompressed (on all the threads there
 // are) and looked at as `unpack` looks at them, so it takes a moment longer than the rest of `info`. The line is the one `unpack` says, and under it what it rests
 // on. It never fails `info`.
 void print_root_info(const std::vector<RootPart>& parts) {
     try {
         std::vector<rootinfo::Report> reports(parts.size());
+        std::vector<std::optional<kernelinfo::Identity>> kernels(parts.size());
         par::for_each(parts.size(), [&](size_t i) {
             const RootPart& part = parts[i];
             try {
                 if (part.raw->empty()) return;
                 const DecodedComponent d = decode_component(*part.raw, part.label, true, part.kernel);
                 if (part.kernel) {
+                    kernels[i] = kernelinfo::read_identity(d.plain);
                     rootinfo::KernelInput in;
                     in.label = part.label;
                     in.bytes = &d.plain;
@@ -6018,6 +6043,8 @@ void print_root_info(const std::vector<RootPart>& parts) {
                 reports[i].notes.push_back(part.label + ": could not be looked at (" + e.what() + ")");
             }
         });
+        for (const std::optional<kernelinfo::Identity>& k : kernels)
+            if (k) print_kernel_identity(*k, "", 16);  // (in front of the line about root, as the kernel is in front of it in the layout)
         rootinfo::Report all;
         for (rootinfo::Report& r : reports) rootinfo::combine(all, std::move(r));
         if (!all.looked() && all.notes.empty()) return;  // (neither a kernel nor a ramdisk in the image)
@@ -6293,6 +6320,8 @@ void print_info(const fs::path& path) {
             std::string why;
             if (const std::optional<fit::Opened> o = fit::open(data, why)) {
                 std::cout << "unpack:      as a FIT image (the data is " << fit::place_name(o->layout.place) << ")\n";
+                for (const fit::Image& image : o->images)
+                    if (image.type == "kernel") print_kernel_identity_of(image.data, 13);
                 for (const std::string& w : fit::wrong_hashes(o->tree, o->images)) std::cout << "hash:        " << w << "\n";
                 print_envelope_info(Envelope::capture(data, 0, o->consumed));
             } else {
@@ -6327,6 +6356,7 @@ void print_info(const fs::path& path) {
             std::cout << "type:        " << uboot_type_name(img.type) << "\n";
             std::cout << "compression: " << uboot_comp_name(img.comp) << "\n";
             std::cout << "data:        " << img.data.size() << " bytes\n";
+            if (const std::string_view type = uboot_type_name(img.type); type == "kernel" || type == "kernel_noload") print_kernel_identity_of(img.data, 13);
             print_envelope_info(Envelope::capture(data, 0, img.consumed));
             break;
         }
@@ -6355,6 +6385,7 @@ void print_info(const fs::path& path) {
             char word[16];
             std::snprintf(word, sizeof word, "0x%08x", img.crc);
             std::cout << "crc:            " << word << (img.crc_ok ? " (matches the payload)" : " (does NOT match the payload)") << "\n";
+            print_kernel_identity_of(img.payload, 16);
             print_envelope_info(Envelope::capture(data, 0, img.file_size()));
             break;
         }
@@ -6376,6 +6407,7 @@ void print_info(const fs::path& path) {
             std::cout << "bootstub:       " << img.bootstub.size() << " bytes\n";
             std::cout << "kernel:         " << img.kernel.size() << " bytes\n";
             std::cout << "ramdisk:        " << img.ramdisk.size() << " bytes (" << codec_name(detect_codec(img.ramdisk)) << ")\n";
+            print_kernel_identity_of(img.kernel, 16);
             std::string parameter;
             for (uint8_t b : img.parameter) {
                 char two[4];
@@ -6397,6 +6429,8 @@ void print_info(const fs::path& path) {
                            << ") addr=0x" << std::hex << s.addr << std::dec
                            << " size=" << s.data.size() << " (" << codec_name(detect_codec(s.data))
                            << ")\n";
+            for (auto& s : img.segments)
+                if (s.role == "kernel") print_kernel_identity_of(s.data, 10);
             if (img.layout) {
                 size_t behind = 0;
                 for (const Bytes& a : img.layout->after) behind += a.size();
@@ -6447,6 +6481,7 @@ void print_info(const fs::path& path) {
             std::cout << "blob:           " << chromeos_description(*c) << "\n";
             std::cout << "cmdline:        " << shown(std::string(c->config.begin(), std::find(c->config.begin(), c->config.end(), 0))) << "\n";
             std::cout << "kernel:         " << kernel.size() << " bytes\n";
+            print_kernel_identity_of(kernel, 16);
             print_envelope_info(c->tail);
             break;
         }

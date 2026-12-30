@@ -2292,6 +2292,88 @@ Bytes kinfo_kernel_with_symbols(const std::vector<std::string>& extra, uint64_t 
     return image_of(p, rng);
 }
 
+// ------------------------------------------------------------------------------------- what `unpack` and `info` say of a kernel --
+
+std::string identity_text(const kernelinfo::Identity& id) {
+    std::string s;
+    for (const kernelinfo::Field& line : kernelinfo::identity_lines(id)) s += line.name + "=" + line.value + ";";
+    return s;
+}
+
+// read_identity() and the identity of the report of analyze() have to tell the same.
+void check_identity(const Bytes& kernel, const std::string& arch, unsigned bits, const std::string& release, const std::string& what) {
+    const kernelinfo::Identity light = kernelinfo::read_identity(kernel);
+    const kernelinfo::Identity full = kernelinfo::identity(kernelinfo::analyze(kernel));
+    EXPECT_MSG(light.arch == arch && light.bits == bits, what + ": " + light.arch + " " + std::to_string(light.bits));
+    EXPECT_MSG(light.release == release, what + ": " + light.release);
+    EXPECT_MSG(identity_text(light) == identity_text(full), what + ": " + identity_text(light) + " / " + identity_text(full));
+}
+
+void test_identity() {
+    const std::string clang = "Android (6443078 based on r383902) clang version 11.0.1";
+    const std::string banner = "Linux version 5.4.125-test (builder@host) (" + clang + ") #1 SMP PREEMPT Fri Aug 6 11:22:29 UTC 2021";
+    {  // arm64 Image: the header tells
+        Img k;
+        k.put(arm64_header(0x80000, 0, 0xa));
+        k.fill(100);
+        k.cstr(banner + "\n");
+        k.fill(100);
+        check_identity(k.b, "ARM64", 64, "5.4.125-test", "arm64");
+        const kernelinfo::Identity id = kernelinfo::read_identity(k.b);
+        EXPECT_MSG(identity_text(id) == "linux=5.4.125-test;arch=64-bit ARM64 (arm64 Image);compiler=" + clang +
+                                            ";built=#1 SMP PREEMPT Fri Aug 6 11:22:29 UTC 2021 (by builder@host);",
+                   identity_text(id));
+        const std::string sum = kernelinfo::summary(kernelinfo::analyze(k.b));
+        EXPECT(sum.find("\n  architecture        64-bit ARM64\n") != std::string::npos);
+    }
+    {  // a zImage: the header tells, the banner is in the compressed kernel
+        const Bytes inner = inner_kernel(banner, false);
+        const Bytes stream = compress(Codec::GZIP, inner);
+        Img z;
+        z.put(zimage_header(0, false));
+        z.fill(0x400 - 0x30);
+        z.put(stream, 4);
+        set_le(z.b, 0x2c, z.b.size(), 4);
+        check_identity(z.b, "ARM", 32, "5.4.125-test", "zImage");
+    }
+    {  // a bzImage: XLF_KERNEL_64 tells (the payload is not looked at for it), the release of the header when the payload cannot be read
+        const Bytes img = bzimage(filler(2000, 5), 4, 0x1000, 2000);
+        check_identity(img, "x86-64", 64, "5.4.125-test", "bzImage");
+    }
+    {  // vmlinux: the ELF header
+        check_identity(elf64(5000, false, 2), "ARM64", 64, "", "vmlinux");
+    }
+    {  // no header: the vermagic
+        Img k;
+        k.fill(1000);
+        k.cstr("Linux version 4.9.0 (a@b) (gcc version 4.9.x) #1 SMP\n");
+        k.cstr("4.9.0 SMP preempt mod_unload ARMv7 p2v8");
+        k.fill(1000);
+        check_identity(k.b, "ARM", 32, "4.9.0", "vermagic ARMv7");
+    }
+    {  // no header: the compiler of the banner
+        Img k;
+        k.fill(1000);
+        k.cstr("Linux version 4.19.0 (a@b) (aarch64-linux-android-gcc (GCC) 4.9) #1 SMP\n");
+        k.fill(1000);
+        check_identity(k.b, "ARM64", 64, "4.19.0", "compiler");
+    }
+    {  // no header and no banner: the names of the sources
+        Img k;
+        k.fill(1000);
+        k.cstr("../arch/arm/kernel/setup.c");
+        k.fill(1000);
+        check_identity(k.b, "ARM", 32, "", "sources");
+    }
+    {  // nothing: no lines
+        Img k;
+        k.fill(5000);
+        check_identity(k.b, "", 0, "", "noise");
+        EXPECT(kernelinfo::identity_lines(kernelinfo::read_identity(k.b)).empty());
+        EXPECT(kernelinfo::identity_lines(kernelinfo::read_identity(Bytes{})).empty());
+    }
+}
+
 int run_kinfo_tests() {
     const Full full = make_full();
     test_threads(full);  // first: it changes the number of threads, which is only safe when no work is running
@@ -2301,6 +2383,7 @@ int run_kinfo_tests() {
     test_kallsyms_absent();
     test_kallsyms_damage();
     test_headers();
+    test_identity();
     test_payloads();
     test_tail();
     test_text();
