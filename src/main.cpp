@@ -6356,7 +6356,7 @@ void print_info(const fs::path& path) {
             std::cout << "type:        " << uboot_type_name(img.type) << "\n";
             std::cout << "compression: " << uboot_comp_name(img.comp) << "\n";
             std::cout << "data:        " << img.data.size() << " bytes\n";
-            if (const std::string_view type = uboot_type_name(img.type); type == "kernel" || type == "kernel_noload") print_kernel_identity_of(img.data, 13);
+            if (const std::string type = uboot_type_name(img.type); type == "kernel" || type == "kernel_noload") print_kernel_identity_of(img.data, 13);
             print_envelope_info(Envelope::capture(data, 0, img.consumed));
             break;
         }
