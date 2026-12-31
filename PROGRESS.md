@@ -2788,6 +2788,15 @@ seen, and the first positive of the root detection that no test built.
   and ran the job again: attempt 2 passed (561 passed, 0 failed, 2 skipped, 13 minutes). A job that is only slow is not to be cancelled; the workflow sets no
   `timeout-minutes`, so a real hang would stop only after the six hours that GitHub allows.
 
+## The kernel at a glance (30-31 Dec 2026)
+
+The author wants the kernel version, its bitness and the rest to be seen right after `unpack` (as the old `kerver` of the utils told them). `unpack` now says, under
+each `kernel_info:` line, and `info` says for every kernel: `linux` (the release), `arch` ("64-bit ARM64 (arm64 Image)"), `compiler`, `built` (build and builder).
+The architecture: the header (arm64 Image, ARM zImage, `xloadflags` of a bzImage, ELF), else the ELF inside, the configuration, the vermagic, the compiler of the
+banner, the names of the sources. `kernelinfo::read_identity` does it without a full `analyze`; `summary.txt` has a line `architecture`. Unit tests in
+`test_identity` (kinfo), the whole suite passed locally with g++-14 (540 checks, 0 failures). On the branch `claude/kernel-identity` with a draft pull request;
+not merged.
+
 ## Next steps (in order)
 
 1. The user's requests of 17 Nov 2026, in this order (one commit per step; narrow checks while they are built, then the one full run):

@@ -148,6 +148,8 @@ struct Tail {
 struct Report {
     Kind kind = Kind::Unknown;
     size_t size = 0;                   // of the bytes that were looked at
+    std::string arch;                  // "ARM64", "ARM", "x86-64", "x86", "RISC-V", "MIPS"; empty: nothing tells (see Identity)
+    unsigned bits = 0;                 // 64 or 32; 0: nothing tells
     std::vector<Field> header;         // what the header of the image says
     std::optional<Payload> payload;    // the kernel inside, when there is one (zImage, bzImage)
     std::vector<Banner> banners;       // the first is the one the kernel prints
@@ -165,6 +167,32 @@ struct Report {
 
 // Everything that can be learned from `kernel`. Never throws. The searches run on several threads.
 Report analyze(const Bytes& kernel);
+
+// What a person wants to know about a kernel at a glance; `unpack` and `info` say it. What is not told stays empty (bits: 0).
+//
+// The architecture and the bitness are taken from the header of the image (arm64 `Image`, ARM `zImage`, the `xloadflags` of an x86 `bzImage`, the header of an ELF),
+// and where that does not tell, from the ELF inside a bzImage, the configuration ("# Linux/arm64 ...", CONFIG_64BIT), the vermagic, the compiler of the banner and
+// the names of the sources that are left in the kernel.
+struct Identity {
+    std::string release;       // "5.10.101-android12-9-00005-g1234567"
+    std::string arch;          // as Report::arch
+    unsigned bits = 0;         // as Report::bits
+    Kind kind = Kind::Unknown;
+    std::string builder;       // "build-user@build-host"
+    std::string compiler;      // "Android (7284624, based on r416183b) clang version 12.0.5, LLD 12.0.5"
+    std::string build;         // "#1 SMP PREEMPT Mon Jan 2 10:00:00 UTC 2023"
+};
+
+// From a report that is made.
+Identity identity(const Report& report);
+
+// For a flat kernel that has no report: its header, its banner, its vermagic and its configuration (of the kernel inside a zImage or a bzImage). Much less work
+// than analyze(). Never throws.
+Identity read_identity(const Bytes& kernel);
+
+// The lines of `identity` for the console, as names and values: linux, arch ("64-bit ARM64 (arm64 Image)"), compiler, built ("#1 SMP ... (user@host)"). Only those
+// that are known.
+std::vector<Field> identity_lines(const Identity& identity);
 
 // Only the build configuration (the IKCFG_ST ... IKCFG_ED gzip stream) of a flat kernel: for what needs the configuration and not the rest of the report
 // (root detection, when the report has not been made). Never throws.

@@ -964,6 +964,20 @@ kernel (a FIT, ...) has `kernel_info/`, `kernel_info_2/`, ... in the order of it
 Sony ELF, Rockchip KRNL and Intel OSIP images are all looked at; a kernel that has no header `abr` knows is searched as a whole, and `summary.txt` says
 "kernel (no header that abr knows)" as its kind.
 
+What a person usually wants first is also on the console, under the `kernel_info:` line of `unpack`, and in `info` for every image with a kernel:
+
+```
+kernel_info: Linux 5.10.101-android12-9-00005-g1234567 (arm64 Image) -> boot/kernel_info/
+  linux:    5.10.101-android12-9-00005-g1234567
+  arch:     64-bit ARM64 (arm64 Image)
+  compiler: Android (7284624, based on r416183b) clang version 12.0.5, LLD 12.0.5
+  built:    #1 SMP PREEMPT Mon Jan 2 10:00:00 UTC 2023 (by build-user@build-host)
+```
+
+The architecture and the bitness come from the header of the image (arm64 `Image`, ARM `zImage`, the `xloadflags` of an x86 `bzImage`, ELF), and where that does
+not tell, from the ELF inside a bzImage, the configuration, the vermagic, the compiler of the banner or the names of the sources that are left in the kernel.
+A line that cannot be known is left out.
+
 What is in it:
 
 | file | what |
